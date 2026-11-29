@@ -68,6 +68,8 @@ services:
       APP_ENV: dev
       HTTP_ADDR: :8080
       DB_DSN: greentravel:greentravel@tcp(mysql:3306)/green_travel_points?parseTime=true&loc=Local&charset=utf8mb4
+      # 后台过期清算间隔；0 = 关闭常驻任务（只保留 /admin/points/expire 手动接口）。
+      POINTS_EXPIRE_INTERVAL: ${POINTS_EXPIRE_INTERVAL:-0}
     ports:
       - "${API_PORT:-8080}:8080"
     depends_on:

@@ -70,7 +70,7 @@ curl http://127.0.0.1:8080/readyz
 | 商品 `1001–1003` | 环保帆布袋 100 分 / 咖啡券 300 分 / 骑行头盔 800 分 |
 | 积分批次 / 流水 | 以库中现有数据为准 |
 
-后台接口测试头：`X-User-Id: 1002`；普通用户头：`X-User-Id: 1`。仅 `APP_ENV=dev` 且 `AUTH_ALLOW_DEV_HEADER=true` 时生效，否则 401。
+接口鉴权：先用手机号 + 口令登录拿 Bearer（`POST /api/v1/auth/login`），后台接口再要求 `role=ADMIN`。开发身份头 `X-User-Id: 1002`（管理员）/`X-User-Id: 1`（普通用户）只是省登录的捷径，**仅 `APP_ENV=dev` 且显式设 `AUTH_ALLOW_DEV_HEADER=true` 时生效**，否则一律 401；共享库不要为此改服务端环境变量。
 
 ## 4. 相关命令
 

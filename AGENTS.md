@@ -244,7 +244,7 @@ domain ◄──────────────────────┘�
 - **流水只追加**：`point_txn` 不更新、不删除；余额变更必须同时写一条流水，`balance_after` 与该次变更后余额一致。
 - **审计只追加**：`audit_log` 不更新、不删除；调账与配置变更的审计写入与业务写在同一事务，调账流水以 `biz_ref_type='audit_log'`、`biz_ref_id=<审计 id>` 回指。
 - **一个业务事务一个事务**：行程上报 = `trip_record` + `carbon_record` + `point_txn` + `point_batch` + `point_account` 余额 + `event_outbox`，全在一个 `tx`，任一步失败整体回滚。
-- **扣分按批次 FIFO**：先扣最早的 `point_batch`（`remaining`、`expires_at`），下单与取消都走批次，不直接改余额了事。行程发放在同一事务写 `point_txn` 与 `point_batch`，由 `grant_txn_id` 关联来源；`point_batch_txn` 仅记录扣减/退款映射。批次不足时直接失败并回滚，不能只扣余额；`consumeBatches` 已按 `expires_at > NOW(3)` 过滤过期批次，取消订单回填也不会复活过期/冲正批次（差额新建批次）；过期清算提供手动接口 `POST /api/v1/admin/points/expire`（带 `reason` 并写审计，无常驻定时任务），对账已有 repo 集成用例，见 §11。
+- **扣分按批次 FIFO**：先扣最早的 `point_batch`（`remaining`、`expires_at`），下单与取消都走批次，不直接改余额了事。行程发放在同一事务写 `point_txn` 与 `point_batch`，由 `grant_txn_id` 关联来源；`point_batch_txn` 仅记录扣减/退款映射。批次不足时直接失败并回滚，不能只扣余额；`consumeBatches` 已按 `expires_at > NOW(3)` 过滤过期批次，取消订单回填也不会复活过期/冲正批次（差额新建批次）；过期清算提供手动接口 `POST /api/v1/admin/points/expire`（带 `reason` 并写审计）；`POINTS_EXPIRE_INTERVAL`（Go duration，最短 1m）大于 0 时启动常驻任务，操作人记 0（系统）、理由固定、与手动接口同一套事务与审计，默认关闭。对账已有 repo 集成用例，见 §11。
 - **并发安全**：涉及余额/库存的读改写必须 `SELECT ... FOR UPDATE`（现有实现见 `apps/api/internal/repo/orders.go` 的 `CreateOrder`）。账户不存在时先 `INSERT IGNORE INTO point_account` 建空账户，**且必须在事务外**：事务内先拿共享锁再升级排他锁会与并发的同名 INSERT 互等（MySQL 1213），见该文件注释。
 - **幂等**：`POST /orders` 支持 `Idempotency-Key`（≤64 字符，唯一键按用户隔离），同一用户命中即返回原订单，不重复扣分；不同用户可用同一个键。
 - **认证限流**：登录与注册按客户端 IP 固定窗口 5 次/分钟，超限 429 `RATE_LIMITED` + `Retry-After`；登录对不存在的用户也跑一次 PBKDF2，避免时序泄露账号存在性。
@@ -406,7 +406,7 @@ E2E **不在门禁里**：它需要真实后端 + 共享库，CI 没有这些环
 
 | 项 | 现状 | 若要接手 |
 | --- | --- | --- |
-| 积分批次 | 行程发放已在同一事务创建 `point_batch`，扣减/退款写 `point_batch_txn`；扣减严格按 FIFO 并跳过已过期批次，批次不足直接失败回滚；取消回填不复活过期/冲正批次。过期清算已有手动接口（`POST /admin/points/expire`，必填 `reason` 并写 `POINTS_EXPIRE` 审计），无常驻定时任务 | 补常驻过期任务 |
+| 积分批次 | 行程发放已在同一事务创建 `point_batch`，扣减/退款写 `point_batch_txn`；扣减严格按 FIFO 并跳过已过期批次，批次不足直接失败回滚；取消回填不复活过期/冲正批次。过期清算有手动接口（`POST /admin/points/expire`，必填 `reason` 并写 `POINTS_EXPIRE` 审计），也可设 `POINTS_EXPIRE_INTERVAL=30m` 启动常驻任务（默认关闭，操作人 0=系统） | 无 |
 | Outbox Worker | Worker 支持短事务认领、重试与死信；业务消费者尚未接入，Worker 当前不启动，事件保持待投递。租约到期可能重复投递 | 接入幂等消费者；补死信查询/人工重放接口；共享库执行 `000009` 前先协调 |
 | 密码哈希 | PBKDF2-HMAC-SHA256（`pbkdf2$600000$salt$digest`，600000 次迭代、32 字节派生、16 字节随机盐；校验时拒绝旧 `sha256$` 与低于 100000 次迭代的记录） | 如需更强 KDF 换 argon2id；换算法时要同时改签发与校验并重设种子 |
 | Token | 自签 HMAC-SHA256 紧凑串，**不是标准 JWT**（无 header 段） | 需要标准 JWT 时统一改签发与校验两端 |
