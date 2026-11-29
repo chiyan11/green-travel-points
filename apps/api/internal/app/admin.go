@@ -64,6 +64,7 @@ type ReconcileItem struct {
 	UserID         int64  `json:"userId"`
 	AccountID      int64  `json:"accountId"`
 	Balance        int64  `json:"balance"`
+	Frozen         int64  `json:"frozen"`
 	LedgerSum      int64  `json:"ledgerSum"`
 	BatchRemaining int64  `json:"batchRemaining"`
 	BatchLedgerSum int64  `json:"batchLedgerSum"`
@@ -86,10 +87,29 @@ type ExpireResult struct {
 }
 
 // AdjustPointsInput 是人工调账入参（UC-15，BR-14 要求必须填理由）。
+// Amount 绝对值上限为 MaxAdjustAmount，避免一次操作把账户余额打穿或溢出 int64。
 type AdjustPointsInput struct {
 	UserID int64  `json:"userId"`
 	Amount int64  `json:"amount"` // 正数=增加，负数=扣减，0 非法
 	Reason string `json:"reason"`
+}
+
+// MaxAdjustAmount 是单次人工调账的绝对值上限（P2-14）。
+// 调账是运营兜底手段，单笔超过一百万的调整应先走财务流程，而不是直接改余额。
+const MaxAdjustAmount int64 = 1_000_000
+
+// ValidateAdjustPoints 校验调账入参：用户/理由必填、金额非 0 且在 ±MaxAdjustAmount 内。
+func ValidateAdjustPoints(in AdjustPointsInput) error {
+	if in.UserID <= 0 || in.Amount == 0 {
+		return ErrInvalidInput
+	}
+	if in.Amount > MaxAdjustAmount || in.Amount < -MaxAdjustAmount {
+		return ErrInvalidInput
+	}
+	if strings.TrimSpace(in.Reason) == "" || len([]rune(strings.TrimSpace(in.Reason))) > 255 {
+		return ErrInvalidInput
+	}
+	return nil
 }
 
 // AdjustResult 是调账结果，带上审计记录 ID 便于对照审计日志。
@@ -104,7 +124,7 @@ type AdjustResult struct {
 type AuditLog struct {
 	ID          int64     `json:"id"`
 	OperatorID  int64     `json:"operatorId"`
-	Action      string    `json:"action"` // ADJUST / CONFIG_UPDATE / TRAVEL_MODE_UPDATE
+	Action      string    `json:"action"` // ADJUST / CONFIG_UPDATE / TRAVEL_MODE_UPDATE / POINTS_EXPIRE / ORDER_CANCEL
 	TargetType  string    `json:"targetType"`
 	TargetID    int64     `json:"targetId"`
 	TargetKey   string    `json:"targetKey"`
@@ -140,6 +160,13 @@ type ConfigUpdate struct {
 	Value string `json:"value"`
 }
 
+// ConfigUpdateInput 是 PUT /admin/config 的请求体：reason 必填（BR-14 审计留痕），
+// items 至少一项，整批在一个事务内生效。
+type ConfigUpdateInput struct {
+	Reason string         `json:"reason"`
+	Items  []ConfigUpdate `json:"items"`
+}
+
 // TravelMode 是一种出行方式及其排放因子（UC-14 可配置项）。
 type TravelMode struct {
 	Code     string  `json:"code"`
@@ -150,11 +177,22 @@ type TravelMode struct {
 }
 
 // TravelModeUpdate 是后台更新出行方式的入参（nil 表示不修改该字段）。
+// Reason 是本次变更理由（BR-14 审计必填），不参与"至少改一个字段"的判断。
 type TravelModeUpdate struct {
 	Name     *string  `json:"name"`
 	EFBase   *float64 `json:"efBase"`
 	EFActual *float64 `json:"efActual"`
 	Enabled  *bool    `json:"enabled"`
+	Reason   string   `json:"reason"`
+}
+
+// ValidateAuditReason 校验审计理由：必填且不超过 255 字（audit_log.reason 列宽）。
+func ValidateAuditReason(reason string) error {
+	reason = strings.TrimSpace(reason)
+	if reason == "" || len([]rune(reason)) > 255 {
+		return ErrInvalidInput
+	}
+	return nil
 }
 
 // AdminStore 是运营后台端口（M8）：商品维护、订单状态流转、积分对账、参数配置。
@@ -171,15 +209,18 @@ type AdminStore interface {
 	// ListConfig / UpdateConfig 读、批量写系统参数（sys_config）。
 	ListConfig(ctx context.Context) ([]ConfigItem, error)
 	// UpdateConfig 批量改参数，并把每次变更写入 audit_log（BR-14：操作人/前后值/理由）。
-	UpdateConfig(ctx context.Context, operatorID int64, updates []ConfigUpdate) ([]ConfigItem, error)
+	UpdateConfig(ctx context.Context, operatorID int64, reason string, updates []ConfigUpdate) ([]ConfigItem, error)
 	// UpdateTravelMode 更新一种出行方式的名称 / 排放因子 / 启用状态（travel_mode），同样留审计。
 	UpdateTravelMode(ctx context.Context, operatorID int64, code string, in TravelModeUpdate) (TravelMode, error)
-	// ExpirePoints 清算已到期批次：写 EXPIRE 反向流水、扣余额、批次置 EXPIRED。
-	ExpirePoints(ctx context.Context) (ExpireResult, error)
+	// ExpirePoints 清算已到期批次：写 EXPIRE 反向流水、扣余额、批次置 EXPIRED，并留审计。
+	ExpirePoints(ctx context.Context, operatorID int64, reason string) (ExpireResult, error)
 	// AdjustPoints 人工调增 / 调减积分（UC-15），必须写 audit_log。
 	AdjustPoints(ctx context.Context, operatorID int64, in AdjustPointsInput) (AdjustResult, error)
 	// ListAuditLogs 按操作人 / 动作 / 对象检索审计日志（UC-19）。
 	ListAuditLogs(ctx context.Context, q AuditQuery) (Page[AuditLog], error)
+	// AdminCancelOrder 由运营取消 PAID / SHIPPED 订单（UC-07 兜底）：
+	// 复用退款、批次回填与库存回补，并写 ORDER_CANCEL 审计。
+	AdminCancelOrder(ctx context.Context, operatorID, orderID int64, reason string) (Order, error)
 }
 
 // configKeyNumericRules 是"取 0 或负值会让主链路失效"的参数语义约束：

@@ -109,6 +109,7 @@ func NewRouter(opt Options) http.Handler {
 				r.Post("/admin/orders/{id}/confirm", admin.transition("confirm", "PAID"))
 				r.Post("/admin/orders/{id}/ship", admin.transition("ship", "SHIPPED"))
 				r.Post("/admin/orders/{id}/complete", admin.transition("complete", "COMPLETED"))
+				r.Post("/admin/orders/{id}/cancel", admin.cancelOrder)
 				r.Get("/admin/points/reconcile", admin.reconcile)
 				r.Post("/admin/points/expire", admin.expirePoints)
 				r.Post("/admin/points/adjust", admin.adjustPoints)

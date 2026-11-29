@@ -74,6 +74,9 @@ const (
 	testSKUID     = int64(9001)
 	testBatchOld  = int64(9001) // 先到期：400 分
 	testBatchNew  = int64(9002) // 后到期：600 分
+
+	// testOperatorID 是夹具里的管理员 user.id（运营取消/审计用例的操作人）。
+	testOperatorID = int64(9003)
 )
 
 func newTestStore(t *testing.T) *Store {
@@ -137,7 +140,8 @@ func resetFixture(t *testing.T, db *sql.DB) {
 
 	for _, stmt := range []string{
 		`INSERT INTO user (id, phone, nickname, password_hash, role, status)
-		 VALUES (9001, '13800009999', '集成测试用户', 'sha256$00$00', 'CITIZEN', 'ACTIVE')`,
+		 VALUES (9001, '13800009999', '集成测试用户', 'sha256$00$00', 'CITIZEN', 'ACTIVE'),
+		        (9003, '13800009997', '集成测试管理员', 'sha256$00$00', 'ADMIN', 'ACTIVE')`,
 		`INSERT INTO point_account (id, user_id, balance, frozen, total_saved_g, version)
 		 VALUES (9001, 9001, 1000, 0, 0, 0)`,
 		// 两笔历史发放流水，保证 Σ(txn) = 余额、且两批次各有独立来源流水（grant_txn_id 唯一）。

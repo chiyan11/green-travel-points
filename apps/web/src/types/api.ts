@@ -128,7 +128,12 @@ export interface AuditLog {
   targetType: AuditTargetType;
 }
 
-export type AuditLogAction = "ADJUST" | "CONFIG_UPDATE" | "TRAVEL_MODE_UPDATE";
+export type AuditLogAction =
+  | "ADJUST"
+  | "CONFIG_UPDATE"
+  | "TRAVEL_MODE_UPDATE"
+  | "POINTS_EXPIRE"
+  | "ORDER_CANCEL";
 
 export interface AuditLogPage {
   items: AuditLog[];
@@ -144,7 +149,12 @@ export interface AuditLogPageResponse {
   message: string;
 }
 
-export type AuditTargetType = "point_account" | "sys_config" | "travel_mode";
+export type AuditTargetType =
+  | "point_account"
+  | "sys_config"
+  | "travel_mode"
+  | "points_expire"
+  | "redeem_order";
 
 export interface AuthSession {
   nickname: string;
@@ -165,6 +175,14 @@ export interface AuthSessionResponse {
 
 export interface CancelOrderInput {
   reason?: string;
+}
+
+export interface CancelOrderRequest {
+  /**
+   * @maxLength 255
+   * @example "用户申请退款"
+   */
+  reason: string;
 }
 
 /** 一条系统参数（`sys_config`）；值一律为字符串，按 `valueType` 解析。 */
@@ -191,6 +209,11 @@ export interface ConfigUpdateInput {
    * @minItems 1
    */
   items: ConfigUpdateItem[];
+  /**
+   * 变更理由（BR-14 必填，写审计）
+   * @maxLength 255
+   */
+  reason: string;
 }
 
 export interface ConfigUpdateItem {
@@ -248,6 +271,14 @@ export interface ErrorEnvelope {
   code: ErrorCode;
   /** 面向人的中文错误说明，可直接展示 */
   message: string;
+}
+
+export interface ExpireRequest {
+  /**
+   * @maxLength 255
+   * @example "月末清算过期积分"
+   */
+  reason: string;
 }
 
 export interface ExpireResponse {
@@ -645,7 +676,7 @@ export interface TravelModeResponse {
   message: string;
 }
 
-/** 至少提交一个字段；缺省字段不修改 */
+/** 至少提交一个业务字段；缺省字段不修改（`reason` 不参与该判断） */
 export interface TravelModeUpdateInput {
   /** @format double */
   efActual?: number;
@@ -653,6 +684,11 @@ export interface TravelModeUpdateInput {
   efBase?: number;
   enabled?: boolean;
   name?: string;
+  /**
+   * 变更理由（BR-14 必填，写审计）
+   * @maxLength 255
+   */
+  reason: string;
 }
 
 export interface Trip {

@@ -140,7 +140,7 @@ func TestExpirePointsRejectsInconsistentAccount(t *testing.T) {
 		`UPDATE point_batch SET expires_at = DATE_SUB(NOW(3), INTERVAL 1 DAY)`)
 	mustExec(t, store.db, `UPDATE point_account SET balance = 500 WHERE id = ?`, testAccountID)
 
-	if _, err := store.ExpirePoints(ctx); !errors.Is(err, app.ErrConflict) {
+	if _, err := store.ExpirePoints(ctx, testOperatorID, "过期清算用例"); !errors.Is(err, app.ErrConflict) {
 		t.Fatalf("余额不足时期望 ErrConflict，实际 %v", err)
 	}
 	if got := mustQueryInt(t, store.db,
@@ -163,7 +163,7 @@ func TestExpirePointsFullBatchKeepsLedgerBalanced(t *testing.T) {
 
 	mustExec(t, store.db,
 		`UPDATE point_batch SET expires_at = DATE_SUB(NOW(3), INTERVAL 1 DAY) WHERE id = ?`, testBatchOld)
-	res, err := store.ExpirePoints(ctx)
+	res, err := store.ExpirePoints(ctx, testOperatorID, "过期清算用例")
 	if err != nil {
 		t.Fatalf("整批清算失败: %v", err)
 	}

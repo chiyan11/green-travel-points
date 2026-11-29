@@ -14,7 +14,7 @@ import (
 // auditEntry 是一次待写入的审计记录。
 type auditEntry struct {
 	operatorID  int64
-	action      string // ADJUST / CONFIG_UPDATE / TRAVEL_MODE_UPDATE
+	action      string // ADJUST / CONFIG_UPDATE / TRAVEL_MODE_UPDATE / POINTS_EXPIRE / ORDER_CANCEL
 	targetType  string // point_account / sys_config / travel_mode
 	targetID    int64
 	targetKey   string
