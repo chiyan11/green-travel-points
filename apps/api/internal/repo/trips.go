@@ -73,11 +73,11 @@ func (s *Store) CreateTrip(ctx context.Context, in app.CreateTripInput) (app.Tri
 		VALUES (?, ?, ?, ?, ?, ?)`, in.UserID, in.Mode, in.DistanceKm, in.TraveledAt, in.TraveledAt, tripHash)
 	if err != nil {
 		if isDuplicate(err) {
-			existing, lookupErr := scanTrip(ctx, tx, in.UserID, tripHash)
+			if rollbackErr := tx.Rollback(); rollbackErr != nil {
+				return app.Trip{}, rollbackErr
+			}
+			existing, lookupErr := scanTrip(ctx, s.db, in.UserID, tripHash)
 			if lookupErr == nil {
-				if err := tx.Commit(); err != nil {
-					return app.Trip{}, err
-				}
 				return existing, nil
 			}
 			if !errors.Is(lookupErr, sql.ErrNoRows) {
@@ -98,15 +98,15 @@ func (s *Store) CreateTrip(ctx context.Context, in app.CreateTripInput) (app.Tri
 		return app.Trip{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO carbon_record (trip_id, ef_base, ef_actual, carbon_saved_g, rule_snapshot, raw_points)
-		VALUES (?, ?, ?, ?, ?, ?)`, tripID, emission.Base, emission.Actual, grant.CarbonSavedGrams, ruleSnapshot, grant.RawPoints); err != nil {
+		INSERT INTO carbon_record (trip_id, ef_base, ef_actual, carbon_saved_g, rule_snapshot, raw_points, computed_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`, tripID, emission.Base, emission.Actual, grant.CarbonSavedGrams, ruleSnapshot, grant.RawPoints, now); err != nil {
 		return app.Trip{}, err
 	}
 	if grant.GrantedPoints > 0 {
 		balance += grant.GrantedPoints
 		res, err := tx.ExecContext(ctx, `
-			INSERT INTO point_txn (account_id, txn_type, amount, balance_after, biz_ref_type, biz_ref_id)
-			VALUES (?, 'TRAVEL', ?, ?, 'trip_record', ?)`, accountID, grant.GrantedPoints, balance, tripID)
+			INSERT INTO point_txn (account_id, txn_type, amount, balance_after, biz_ref_type, biz_ref_id, occurred_at)
+			VALUES (?, 'TRAVEL', ?, ?, 'trip_record', ?, ?)`, accountID, grant.GrantedPoints, balance, tripID, now)
 		if err != nil {
 			return app.Trip{}, err
 		}
@@ -225,10 +225,12 @@ func (s *Store) tripRule(ctx context.Context) (domain.PointsRule, int64, error) 
 		MinDistanceKm: minDistance, MaxDistanceKm: maxDistance}, expireDays, nil
 }
 
-func scanTrip(ctx context.Context, tx *sql.Tx, userID int64, hash string) (app.Trip, error) {
+func scanTrip(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, userID int64, hash string) (app.Trip, error) {
 	var trip app.Trip
 	var id int64
-	err := tx.QueryRowContext(ctx, `
+	err := db.QueryRowContext(ctx, `
 		SELECT tr.id, tr.mode_code, tr.distance_km, tr.started_at, cr.carbon_saved_g, cr.raw_points,
 		       COALESCE(pt.amount, 0), tr.status
 		FROM trip_record tr JOIN carbon_record cr ON cr.trip_id = tr.id

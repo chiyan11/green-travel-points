@@ -32,7 +32,7 @@ var txnReason = map[string]string{
 //
 // 口径：
 //   - balance / frozen / total_saved_g 取 point_account 快照；
-//   - earnedThisMonth / earnedToday 统计 point_txn 中正数入账（含 TRAVEL / ADJUST）；
+//   - earnedThisMonth / earnedToday 统计服务器自然月 / 自然日的行程积分；
 //   - dailyCap 取 sys_config.daily_points_cap，0 表示不限制。
 func (s *Store) Summary(ctx context.Context, userID int64) (app.PointsSummary, error) {
 	out := app.PointsSummary{DailyCap: s.dailyCap(ctx)}
@@ -53,13 +53,17 @@ func (s *Store) Summary(ctx context.Context, userID int64) (app.PointsSummary, e
 	out.Available = balance - frozen
 	out.TotalCarbonSavedGrams = totalSaved
 
+	now := time.Now()
+	today := startOfDay(now)
+	month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
 	err = s.db.QueryRowContext(ctx,
 		`SELECT
-		   COALESCE(SUM(CASE WHEN t.occurred_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01') THEN t.amount END), 0),
-		   COALESCE(SUM(CASE WHEN t.occurred_at >= CURDATE() THEN t.amount END), 0)
+		   COALESCE(SUM(CASE WHEN t.occurred_at >= ? AND t.occurred_at < ? THEN t.amount END), 0),
+		   COALESCE(SUM(CASE WHEN t.occurred_at >= ? AND t.occurred_at < ? THEN t.amount END), 0)
 		 FROM point_txn t
 		 JOIN point_account a ON a.id = t.account_id
-		 WHERE a.user_id = ? AND t.amount > 0 AND t.txn_type <> 'REFUND'`, userID,
+		 WHERE a.user_id = ? AND t.amount > 0 AND t.txn_type = 'TRAVEL'`,
+		month, month.AddDate(0, 1, 0), today, today.AddDate(0, 0, 1), userID,
 	).Scan(&out.EarnedThisMonth, &out.EarnedToday)
 	if err != nil {
 		return out, err
@@ -144,7 +148,7 @@ func (s *Store) DailyCarbon(ctx context.Context, userID int64, days int) ([]app.
 		days = 365
 	}
 	now := time.Now()
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	today := startOfDay(now)
 	start := today.AddDate(0, 0, -(days - 1))
 
 	rows, err := s.db.QueryContext(ctx,

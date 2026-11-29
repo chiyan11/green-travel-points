@@ -174,6 +174,7 @@ export interface AuthSessionResponse {
 }
 
 export interface CancelOrderInput {
+  /** 取消原因，去除首尾空白后最多 255 字符 */
   reason?: string;
 }
 
@@ -226,7 +227,7 @@ export interface ConfigUpdateItem {
 export interface CreateOrderInput {
   /** @format int64 */
   productId: number;
-  /** 收货人，缺省为「本人」 */
+  /** 收货人，去除首尾空白后最多 64 字符，缺省为「本人」 */
   receiver?: string;
   /**
    * 省略或 0 时由后端挑选第一个有库存的 SKU

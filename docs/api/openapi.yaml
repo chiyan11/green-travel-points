@@ -1357,12 +1357,13 @@ components:
           description: 省略或 0 时由后端挑选第一个有库存的 SKU
         receiver:
           type: string
-          description: 收货人，缺省为「本人」
+          description: 收货人，去除首尾空白后最多 64 字符，缺省为「本人」
     CancelOrderInput:
       type: object
       properties:
         reason:
           type: string
+          description: 取消原因，去除首尾空白后最多 255 字符
     AdminSKUInput:
       type: object
       required: [name, pointsPrice, stock]

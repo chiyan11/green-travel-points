@@ -371,6 +371,8 @@ pwsh -File .\scripts\verify.ps1
 
 可调参数存 `sys_config`、排放因子存 `travel_mode`，**业务代码不硬编码**；默认值与 `domain.DefaultPointsRule()` 一致（100 g = 1 分、单日上限 500 分、单次距离 0.1–100 km）。
 
+积分概览中的今日和本月获得按服务端所在时区的自然日、自然月统计，仅包含行程发放，不包含人工调账或退款。行程积分与碳记录使用应用时间写入；已有历史数据需先核对原数据库时区。
+
 **5 条不变量**（写进测试断言）
 
 1. 账本等价：`point_account.balance == Σ(point_txn.amount)`；
