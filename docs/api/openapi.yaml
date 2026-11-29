@@ -552,6 +552,37 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/IllegalTransition'
+  /api/v1/admin/orders/{id}/cancel:
+    post:
+      tags: [admin]
+      summary: 运营取消订单（PAID / SHIPPED）
+      description: |
+        只允许取消 `PAID` / `SHIPPED` 的订单：`PENDING` 由用户自助取消，`COMPLETED` 已履约不可退。
+        按原路退回积分（已过期批次不复活，差额新建批次并重算有效期）、回补库存、写 `OrderCancelled` 事件，
+        并写一条 `ORDER_CANCEL` 审计（操作人 / 前后状态 / 理由）。
+      parameters:
+        - $ref: '#/components/parameters/PathID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelOrderRequest'
+      responses:
+        '200':
+          description: 取消后的订单
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderResponse'
+        '400':
+          $ref: '#/components/responses/InvalidArgument'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/IllegalTransition'
   /api/v1/admin/points/reconcile:
     get:
       tags: [admin]
@@ -574,6 +605,14 @@ paths:
         把 `status='ACTIVE'` 且 `expires_at <= NOW()` 的批次置为 `EXPIRED`，
         写 `EXPIRE` 反向流水、扣减账户余额，并在 `point_batch_txn` 记一笔负明细。
         每批次最多一条 `EXPIRE` 流水（`uk_point_txn_biz` 兜底），重复调用第二次返回全 0。
+        必须填 `reason`：有批次被清算时写一条 `POINTS_EXPIRE` 审计（操作人 / 批次数 / 总积分 / 前后余额）；
+        没有任何批次过期时不写审计。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExpireRequest'
       responses:
         '200':
           description: 清算结果
@@ -590,7 +629,8 @@ paths:
       description: |
         必须填 `reason`（BR-14）。调增同时写 `point_batch`（有效期取 `points_expire_days`），
         调减按 FIFO 消耗批次；变动写 `audit_log`（操作人 / 前后余额 / 理由）并可用
-        `/admin/audit-logs` 反查。`balance + amount < 0` 时返回 409 `INSUFFICIENT_POINTS`。
+        `/admin/audit-logs` 反查。`balance + amount < 0` 或可扣批次不足时返回 409 `INSUFFICIENT_POINTS`。
+        单笔 `|amount|` 不得超过 1,000,000，且做 int64 加法溢出检查，越界返回 400。
       requestBody:
         required: true
         content:
@@ -667,6 +707,7 @@ paths:
       description: |
         整批在一个事务里写入，任一项非法则全部回滚；成功后返回更新后的全量参数。
         键必须已存在于 `sys_config`，值按 `valueType` 校验。
+        `reason` 必填：每个真正发生变化的键都会写一条 `CONFIG_UPDATE` 审计（同值重设不写）。
       requestBody:
         required: true
         content:
@@ -690,7 +731,8 @@ paths:
       summary: 更新出行方式（UC-14）
       description: |
         可改 name / efBase / efActual / enabled，缺省字段不动；成功后返回该方式最新值。
-        `efActual` 必须小于 `efBase`；`enabled=false` 后该方式上报行程会被拒绝。
+        `reason` 必填并写入 `TRAVEL_MODE_UPDATE` 审计；`efActual` 必须小于 `efBase`；
+        `enabled=false` 后该方式上报行程会被拒绝。
       parameters:
         - name: code
           in: path
@@ -1614,8 +1656,12 @@ components:
           description: 字符串形态的新值，按该参数的 `valueType` 校验
     ConfigUpdateInput:
       type: object
-      required: [items]
+      required: [reason, items]
       properties:
+        reason:
+          type: string
+          maxLength: 255
+          description: 变更理由（BR-14 必填，写审计）
         items:
           type: array
           minItems: 1
@@ -1663,8 +1709,13 @@ components:
           description: 停用后该方式上报行程返回 400
     TravelModeUpdateInput:
       type: object
-      description: 至少提交一个字段；缺省字段不修改
+      description: 至少提交一个业务字段；缺省字段不修改（`reason` 不参与该判断）
+      required: [reason]
       properties:
+        reason:
+          type: string
+          maxLength: 255
+          description: 变更理由（BR-14 必填，写审计）
         name:
           type: string
         efBase:
@@ -1686,6 +1737,22 @@ components:
           type: string
         data:
           $ref: '#/components/schemas/AdminTravelMode'
+    ExpireRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          maxLength: 255
+          example: 月末清算过期积分
+    CancelOrderRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          maxLength: 255
+          example: 用户申请退款
     ExpireResult:
       type: object
       description: 一次积分过期清算的结果
@@ -1760,10 +1827,10 @@ components:
           $ref: '#/components/schemas/AdjustResult'
     AuditLogAction:
       type: string
-      enum: [ADJUST, CONFIG_UPDATE, TRAVEL_MODE_UPDATE]
+      enum: [ADJUST, CONFIG_UPDATE, TRAVEL_MODE_UPDATE, POINTS_EXPIRE, ORDER_CANCEL]
     AuditTargetType:
       type: string
-      enum: [point_account, sys_config, travel_mode]
+      enum: [point_account, sys_config, travel_mode, points_expire, redeem_order]
     AuditLog:
       type: object
       required: [id, operatorId, action, targetType, targetId, targetKey, amount, beforeValue, afterValue, reason, createdAt]
