@@ -1,4 +1,5 @@
--- 执行前协调共享库；异常快照会使迁移失败，不会静默写入零分。
+-- 执行前协调共享库；异常 JSON 会使迁移失败。
+-- 若旧版 000008 已将异常值写成合法的 0，无法区分真实零分，须从备份核对后再执行。
 SET @old_sql_mode = @@SESSION.sql_mode;
 SET SESSION sql_mode = 'STRICT_ALL_TABLES';
 SET @ddl = IF(

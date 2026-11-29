@@ -37,6 +37,8 @@ npm run gen:api     # 读 ../../docs/api/openapi.yaml，生成 src/types/api.ts�
 - 统一响应壳：`{"code":"OK","message":"ok","data":...}`；错误时 `data` 省略。
 - 分页参数：`page`（从 1 起，默认 1，上限 100000，超限返回 400）、`pageSize`（默认 20，上限 100）；响应 `{items, page, pageSize, total}`。
 - 请求超时后若尚未发送响应，处理器返回时使用 504 `UNAVAILABLE` 响应壳；处理器需要配合请求上下文取消，已发送的响应无法更改。
+- 商品关键词按字面子串匹配，`%`、`_` 和 `\` 不作为通配符。
+- 服务端发生 panic 且尚未发送响应时，返回 500 `INTERNAL` 统一响应壳，不暴露异常详情。
 - 时间：RFC3339（带时区）。行程上报的 `traveledAt` 只能是服务器当前时间前 7 天内的时间；每日积分上限按服务器当前自然日统计，不能通过传入其他日期重置。
 - 金额/积分：整数 `int64`。
 - 身份：使用 `Authorization: Bearer <token>`（登录 / 注册响应里的 `token`，Bearer 不区分大小写）。仅 `APP_ENV=dev` 且显式设置 `AUTH_ALLOW_DEV_HEADER=true` 时接受 `X-User-Id: <正整数>`；其他环境开启该开关会拒绝启动，生产还必须显式设置 `AUTH_SECRET`。
@@ -58,7 +60,7 @@ npm run gen:api     # 读 ../../docs/api/openapi.yaml，生成 src/types/api.ts�
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/v1/points/summary` | 余额 / 冻结 / 可用 / 累计减碳 / 本月获得 / 今日获得 / 日上限（`earnedToday` 已排除退款） |
+| GET | `/api/v1/points/summary` | 余额 / 冻结 / 可用 / 累计减碳 / 本月获得 / 今日获得 / 日上限（获得仅统计服务器自然日、自然月内的行程积分，不含调账和退款） |
 | GET | `/api/v1/points/transactions` | 流水；`type` 可逗号多选，支持 `TRAVEL/REDEEM/REFUND/ADJUST/EXPIRE` 及前端别名 `EARN/SPEND/REVERSE` |
 | GET | `/api/v1/points/daily-carbon?days=7` | 最近 N 天逐日碳减排量（缺失日期补 0），供前端趋势图 |
 
@@ -74,7 +76,7 @@ npm run gen:api     # 读 ../../docs/api/openapi.yaml，生成 src/types/api.ts�
 | GET | `/api/v1/orders` | 我的订单；`status` 可选 |
 | POST | `/api/v1/orders/{id}/cancel` | 取消订单（仅 `PENDING`），body `{"reason":"..."}` |
 
-下单请求：`{"productId": 1001, "receiver": "本人"}`（`skuId` 可选，缺省由后端挑第一个有库存的 SKU）。
+下单请求：`{"productId": 1001, "receiver": "本人"}`（`skuId` 可选，缺省由后端挑第一个有库存的 SKU）。收货人去除首尾空白后最多 64 字符；取消原因去除首尾空白后最多 255 字符，超长返回 400。
 
 事务步骤（与 `docs/uml/10-序列图-兑换下单.puml` 一致）：
 0. 事务外先 `INSERT IGNORE INTO point_account` 建空账户——事务内先取共享锁再升排他锁会与并发的同名 INSERT 互等（MySQL 1213），见 `apps/api/internal/repo/orders.go` 注释；
@@ -88,6 +90,7 @@ npm run gen:api     # 读 ../../docs/api/openapi.yaml，生成 src/types/api.ts�
 - 扣减严格按 `expires_at, id` 升序（真 FIFO），每笔消耗写入 `point_batch_txn`（`amount` 为负）；
 - 批次不足时返回 `409 INSUFFICIENT_POINTS`，订单事务整体回滚，不允许只扣余额；
 - 已知缺口：过期批次过滤已于 2026-11-28（`75b954a`）补入 `consumeBatches`（`expires_at > NOW(3)`）；常驻过期任务仍未建，见 §6.2 与 DEV-03；
+- `consumeBatches` 已按 `expires_at > NOW(3)` 过滤（PR #65），过期批次不会再被优先扣减；
 - 取消订单时按 `point_batch_txn` 原路回填到**原批次**（`expires_at` 不变，`amount` 为正）；
   找不到消费明细（历史数据）才按 `points_expire_days` 新建批次；
 - 恒等式：`Σ(point_account.balance) − Σ(point_batch.remaining WHERE status='ACTIVE') = 0`；
@@ -240,6 +243,7 @@ UPDATE user SET password_hash =
 | POST | `/api/v1/admin/orders/{id}/confirm` | `PENDING → PAID`（商户确认） |
 | POST | `/api/v1/admin/orders/{id}/ship` | `PAID → SHIPPED`（发货） |
 | POST | `/api/v1/admin/orders/{id}/complete` | `SHIPPED → COMPLETED`（核销完成） |
+| POST | `/api/v1/admin/orders/{id}/cancel` | 运营取消 `PAID` / `SHIPPED` 订单：原路退积分、回补库存、写审计 |
 | GET | `/api/v1/admin/points/reconcile` | 全量积分对账：校验余额、流水合计与批次守恒，返回不一致账户（BR-07 证据） |
 | POST | `/api/v1/admin/points/expire` | 手动触发积分过期清算：到期批次置 `EXPIRED`、写 `EXPIRE` 流水、扣余额 |
 | POST | `/api/v1/admin/points/adjust` | 人工调增 / 调减积分（UC-15），必填理由，变动写 `audit_log` |
@@ -296,8 +300,10 @@ UPDATE user SET password_hash =
 `PUT /api/v1/admin/config` 批量提交，成功后返回**更新后的全量参数**：
 
 ```json
-{"items": [{"key": "daily_points_cap", "value": "10"}]}
+{"reason": "答辩前调低每日上限", "items": [{"key": "daily_points_cap", "value": "10"}]}
 ```
+
+`reason` 必填（BR-14）：每个真正发生变化的键写一条 `CONFIG_UPDATE` 审计，同值重设不写。
 
 校验规则（任一条不满足 → `400 INVALID_ARGUMENT`，整批不落库）：
 
@@ -312,7 +318,7 @@ UPDATE user SET password_hash =
 `PUT /api/v1/admin/travel-modes/{code}` 改一种出行方式（`nil` 字段不动），成功返回该方式最新值：
 
 ```json
-{"efActual": 50, "enabled": true}
+{"reason": "公交因子按实测调整", "efActual": 50, "enabled": true}
 ```
 
 返回：
@@ -321,7 +327,8 @@ UPDATE user SET password_hash =
 {"code": "bus", "name": "公交", "efBase": 192, "efActual": 50, "enabled": true}
 ```
 
-约束：至少提交一个字段；`name` 非空；`efBase > 0`；`efActual ≥ 0`；提交后复核
+约束：`reason` 必填（写 `TRAVEL_MODE_UPDATE` 审计，不参与"至少改一个字段"的判断）；
+至少提交一个业务字段；`name` 非空；`efBase > 0`；`efActual ≥ 0`；提交后复核
 `efActual < efBase`（否则该方式永远算不出碳减排量）。`enabled = false` 后该方式上报行程会返回
 `400 INVALID_ARGUMENT`（未知或已停用的出行方式）。方式不存在返回 `404 NOT_FOUND`。
 
@@ -330,7 +337,9 @@ UPDATE user SET password_hash =
 
 ### 6.2 积分过期清算（P3-3）
 
-`POST /api/v1/admin/points/expire` 手动触发（没有常驻定时任务，演示与运维都用它），返回：
+`POST /api/v1/admin/points/expire` 手动触发（演示与运维用它，需管理员 Bearer + `reason`），返回：
+
+> 需要定时执行时设环境变量 `POINTS_EXPIRE_INTERVAL=30m`（Go duration，最短 `1m`，`0` = 关闭，默认关闭）。常驻任务与手动接口走同一段逻辑：审计 `operator_id=0`（系统）、`reason` 固定为「系统定时清算过期积分」，单次失败只记 warn 日志并在下一个周期重试。整轮清算是一个事务：某个账户账实不符（到期积分大于余额）会让该轮整体回滚并在下个周期重试，先按 `/admin/points/reconcile` 修数据再等自动清算。
 
 ```json
 {"batches": 1, "points": 1200, "accounts": 1}
@@ -349,6 +358,7 @@ UPDATE user SET password_hash =
 | 余额 | `point_account.balance` 扣减并 `version+1`，全程单事务；锁顺序 `account → batch`（与下单一致，避免死锁） |
 | 账实不符 | 清算前先校验 `balance ≥ Σ(到期批次 remaining)`；不足则整笔回滚并返回 `409 CONFLICT`（不写 `EXPIRE`、不改批次与余额），差额由 `/admin/points/reconcile` 定位 |
 | 不变量 | 正常数据下结束后仍满足 `Σ(point_account.balance) − Σ(point_batch.remaining WHERE status='ACTIVE') = 0` |
+| 审计 | `reason` 必填；有批次被清算时写 `audit_log(action='POINTS_EXPIRE', target_type='points_expire', target_key='batches=N;accounts=N', amount=总积分, before/after=涉及账户余额合计, reason)`，没有批次过期时不写 |
 
 演示步骤（本地库）：
 
@@ -358,7 +368,7 @@ mysql --user=greentravel --password=greentravel --host=127.0.0.1 green_travel_po
   -e "UPDATE point_batch SET expires_at = NOW(3) - INTERVAL 1 DAY WHERE id = 1001;"
 
 # 2) 触发清算（1002 是 ADMIN）
-curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/v1/admin/points/expire
+curl -X POST -H "Authorization: Bearer $TOKEN"   -H "Content-Type: application/json"   -d '{"reason":"月末清算过期积分"}'   http://127.0.0.1:8080/api/v1/admin/points/expire
 # → {"batches":1,"points":1200,"accounts":1}
 
 # 3) 复核：余额归零、批次 EXPIRED、账本仍平
@@ -367,6 +377,9 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/v1/admi
 ```
 
 > 已知前提：`/trips` 发分已在同一事务写 `point_batch`；批次不足已改为整笔失败回滚（PR #40）。2026-11-28（`75b954a`）已补 `expires_at > NOW(3)` 过滤，过期批次不再参与扣减（回归 `TestCreateOrderSkipsExpiredBatches`）；常驻过期任务仍属 DEV-03。若历史库中余额与批次剩余已不等，过期清算会拒绝执行（`409 CONFLICT`），需要先用 `/admin/points/reconcile` 定位再人工修数。
+> 已知前提：`/trips` 发分已在同一事务写 `point_batch`；批次不足会整笔失败回滚（PR #40）；
+> `consumeBatches` 已过滤 `expires_at > NOW(3)`（PR #65），过期批次不会再被优先扣减。
+> 取消订单回填时也不会复活已过期/已冲正批次，差额改为新建批次（有效期重新计算）。
 
 ### 6.2.1 对账口径（P1-6）
 
@@ -377,6 +390,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/v1/admi
 | `balance` / `ledgerSum` | `point_account.balance == Σ(point_txn.amount)` | `BALANCE_LEDGER_MISMATCH` |
 | `batchRemaining` | `Σ(point_batch.remaining WHERE status='ACTIVE')`；与 `balance` 比对 | `BATCH_BALANCE_MISMATCH` |
 | `batchLedgerSum` | `Σ(point_batch.granted_amount) + Σ(point_batch_txn.amount)`；与 `batchRemaining` 比对 | `BATCH_LEDGER_MISMATCH` |
+| `frozen` | 冻结积分必须落在 `[0, balance]` | `FROZEN_NEGATIVE`（<0）/ `FROZEN_EXCEEDS_BALANCE`（>balance） |
 
 无问题只计 `accounts`，不进入 `mismatches`；有问题时该项的 `reason` 为原因码逗号拼接：
 
@@ -398,7 +412,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/v1/admi
 | 规则 | 说明 |
 | --- | --- |
 | 入参 | `userId > 0`、`amount ≠ 0`（正增负减）、`reason` 非空且 ≤255 字；缺一项 → `400` |
-| 扣减下限 | `balance + amount < 0` → `409 INSUFFICIENT_POINTS`，整笔不落库 |
+| 扣减下限 | `balance + amount < 0` → `409 INSUFFICIENT_POINTS`，整笔不落库；调减时批次不足同样 409 |
+| 单笔上限 | `abs(amount) ≤ 1,000,000`（`app.MaxAdjustAmount`），越界 → `400`；调增另做 int64 加法溢出检查 |
 | 流水 | `point_txn(txn_type='ADJUST', amount=±, biz_ref_type='audit_log', biz_ref_id=auditId)`，积分变动可反查来源（NFR-12） |
 | 批次 | 调增同时写 `point_batch`（有效期取 `points_expire_days`）；调减按 FIFO 消耗批次，批次不足则整笔操作失败回滚，不允许只扣余额 |
 | 审计 | `audit_log(action='ADJUST', operator_id=当前管理员, target_key=userId, amount, before_value, after_value, reason)`，与流水、余额同事务 |
@@ -406,7 +421,21 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/v1/admi
 
 **配置变更也留审计**（BR-14）：`PUT /admin/config` 每个真正变了的键写一条 `CONFIG_UPDATE`
 （前后值 + 键名）；`PUT /admin/travel-modes/{code}` 写一条 `TRAVEL_MODE_UPDATE`
-（`name=…;efBase=…;efActual=…;enabled=…`）。值没变不记，避免刷屏。
+（`name=…;efBase=…;efActual=…;enabled=…`）；两者都必须带 `reason`。值没变不记，避免刷屏。
+
+审计动作共 5 种：`ADJUST`（人工调账）、`CONFIG_UPDATE`（参数变更）、`TRAVEL_MODE_UPDATE`
+（出行方式变更）、`POINTS_EXPIRE`（过期清算）、`ORDER_CANCEL`（运营取消订单）；
+`operatorId` 查询参数一旦提供必须是正整数，非法值返回 `400`（不会退化成"不过滤"）。
+
+**运营取消订单** `POST /api/v1/admin/orders/{id}/cancel`，只接受 `PAID` / `SHIPPED`：
+
+```json
+{"reason": "用户申请退款"}
+```
+
+与用户自助取消共用退款逻辑（原路回填批次、差额新建、回补库存、写 `OrderCancelled` 事件），
+额外写一条 `ORDER_CANCEL` 审计；`PENDING` 单返回 `409 ILLEGAL_TRANSITION`（请用户自己取消），
+`COMPLETED` 已履约不可退。
 
 **审计查询** `GET /api/v1/admin/audit-logs?operatorId=&action=&targetType=&targetKey=&page=&pageSize=`：
 

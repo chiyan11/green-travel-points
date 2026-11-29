@@ -31,6 +31,40 @@ import (
 // 安全约束：库名必须以 _test 结尾——这些用例会整表清空，指错库会把演示数据洗掉。
 const testDSNEnv = "REPO_TEST_DSN"
 
+func TestLiteralLike(t *testing.T) {
+	for _, tt := range []struct{ input, want string }{
+		{"abc", "%abc%"},
+		{"%_!\\", "%!%!_!!\\%"},
+	} {
+		if got := literalLike(tt.input); got != tt.want {
+			t.Errorf("literalLike(%q) = %q, want %q", tt.input, got, tt.want)
+		}
+	}
+}
+
+func TestProductKeywordLiteralIntegration(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	for i, name := range []string{"marker%percent", "marker_under", `marker\slash`, "marker!bang", "markerXother"} {
+		mustExec(t, store.db, `INSERT INTO product
+			(id, merchant_id, name, description, category, cover_url, status, sort_order, limit_per_user)
+			VALUES (?, ?, ?, '', 'test', '', 'ONLINE', 0, 0)`, 9100+i, testMerchant, name)
+	}
+	for i, keyword := range []string{"%", "_", `\`, "!"} {
+		t.Run(keyword, func(t *testing.T) {
+			want := int64(9100 + i)
+			user, err := store.ListProducts(ctx, app.ProductQuery{Keyword: keyword})
+			if err != nil || user.Total != 1 || len(user.Items) != 1 || user.Items[0].ID != want {
+				t.Fatalf("user search: result=%+v err=%v, want id=%d", user, err, want)
+			}
+			admin, err := store.ListAllProducts(ctx, app.AdminProductQuery{Keyword: keyword})
+			if err != nil || admin.Total != 1 || len(admin.Items) != 1 || admin.Items[0].ID != want {
+				t.Fatalf("admin search: result=%+v err=%v, want id=%d", admin, err, want)
+			}
+		})
+	}
+}
+
 // 固定夹具 ID，与种子数据（1001–1003）互不重叠。
 const (
 	testUserID    = int64(9001)
@@ -40,6 +74,9 @@ const (
 	testSKUID     = int64(9001)
 	testBatchOld  = int64(9001) // 先到期：400 分
 	testBatchNew  = int64(9002) // 后到期：600 分
+
+	// testOperatorID 是夹具里的管理员 user.id（运营取消/审计用例的操作人）。
+	testOperatorID = int64(9003)
 )
 
 func newTestStore(t *testing.T) *Store {
@@ -103,7 +140,8 @@ func resetFixture(t *testing.T, db *sql.DB) {
 
 	for _, stmt := range []string{
 		`INSERT INTO user (id, phone, nickname, password_hash, role, status)
-		 VALUES (9001, '13800009999', '集成测试用户', 'sha256$00$00', 'CITIZEN', 'ACTIVE')`,
+		 VALUES (9001, '13800009999', '集成测试用户', 'sha256$00$00', 'CITIZEN', 'ACTIVE'),
+		        (9003, '13800009997', '集成测试管理员', 'sha256$00$00', 'ADMIN', 'ACTIVE')`,
 		`INSERT INTO point_account (id, user_id, balance, frozen, total_saved_g, version)
 		 VALUES (9001, 9001, 1000, 0, 0, 0)`,
 		// 两笔历史发放流水，保证 Σ(txn) = 余额、且两批次各有独立来源流水（grant_txn_id 唯一）。

@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestLoadRequiresAuthSecretInProd(t *testing.T) {
 	t.Setenv("APP_ENV", "prod")
@@ -67,6 +70,45 @@ func TestLoadRejectsDevHeaderOutsideDev(t *testing.T) {
 			t.Setenv("AUTH_ALLOW_DEV_HEADER", "true")
 			if _, err := Load(); err == nil {
 				t.Fatal("非开发环境不允许启用开发身份头")
+			}
+		})
+	}
+}
+
+func TestPointsExpireIntervalDefaultsToDisabled(t *testing.T) {
+	t.Setenv("APP_ENV", "dev")
+	t.Setenv("POINTS_EXPIRE_INTERVAL", "")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.PointsExpireInterval != 0 {
+		t.Fatalf("默认应为 0（关闭），实际 %v", cfg.PointsExpireInterval)
+	}
+}
+
+func TestPointsExpireIntervalAcceptsDuration(t *testing.T) {
+	t.Setenv("APP_ENV", "dev")
+	t.Setenv("POINTS_EXPIRE_INTERVAL", "30m")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.PointsExpireInterval != 30*time.Minute {
+		t.Fatalf("PointsExpireInterval = %v，期望 30m", cfg.PointsExpireInterval)
+	}
+}
+
+func TestPointsExpireIntervalRejectsInvalidValues(t *testing.T) {
+	cases := []string{"-1m", "30s", "abc"}
+	for _, raw := range cases {
+		t.Run(raw, func(t *testing.T) {
+			t.Setenv("APP_ENV", "dev")
+			t.Setenv("POINTS_EXPIRE_INTERVAL", raw)
+			if _, err := Load(); err == nil {
+				t.Fatalf("POINTS_EXPIRE_INTERVAL=%q 应被拒绝", raw)
 			}
 		})
 	}

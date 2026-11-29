@@ -18,7 +18,23 @@ const (
 	MaxPhoneRunes              = 20  // user.phone VARCHAR(20)
 	MaxNicknameRunes           = 64  // user.nickname VARCHAR(64)
 	MaxPasswordRunes           = 128 // 上限只防超长输入；存储的是定长 PBKDF2 摘要
+	MaxOrderReceiverRunes      = 64  // redeem_order.receiver VARCHAR(64)
+	MaxOrderCancelReasonRunes  = 255 // redeem_order.cancel_reason VARCHAR(255)
 )
+
+func ValidateOrderReceiver(receiver string) error {
+	if utf8.RuneCountInString(strings.TrimSpace(receiver)) > MaxOrderReceiverRunes {
+		return ErrInvalidInput
+	}
+	return nil
+}
+
+func ValidateOrderCancelReason(reason string) error {
+	if utf8.RuneCountInString(strings.TrimSpace(reason)) > MaxOrderCancelReasonRunes {
+		return ErrInvalidInput
+	}
+	return nil
+}
 
 // 与前端 lib/validators.ts 保持同一口径：1 开头、第二位 3-9、共 11 位。
 var phonePattern = regexp.MustCompile("^1[3-9][0-9]{9}$")

@@ -2,13 +2,75 @@ package repo
 
 import (
 	"context"
+	"database/sql"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+
 	"greentravelpoints/internal/app"
 	"greentravelpoints/internal/eventbus"
 )
+
+func TestSnapshotMigrationValidation(t *testing.T) {
+	script, err := os.ReadFile("../../../../db/migrations/000008_rule_snapshot_json.up.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, snapshot, want string
+		valid                bool
+	}{
+		{"normal", "carbon_per_point=100;daily_cap=500;raw_points=19;granted_points=12", "19", true},
+		{"zero", "carbon_per_point=100;daily_cap=0;raw_points=0;granted_points=0", "0", true},
+		{"missing", "carbon_per_point=100;daily_cap=500;granted_points=12", "", false},
+		{"invalid", "carbon_per_point=100;daily_cap=500;raw_points=abc;granted_points=12", "", false},
+		{"overflow", "carbon_per_point=100;daily_cap=500;raw_points=9223372036854775808;granted_points=12", "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newTestStore(t)
+			mustExec(t, store.db, `INSERT INTO carbon_record
+				(trip_id, ef_base, ef_actual, carbon_saved_g, rule_snapshot, raw_points)
+				VALUES (9100, 192, 0, 0, ?, 0)`, tt.snapshot)
+			const validSnapshot = "carbon_per_point=100;daily_cap=500;raw_points=19;granted_points=12"
+			mustExec(t, store.db, `INSERT INTO carbon_record
+				(trip_id, ef_base, ef_actual, carbon_saved_g, rule_snapshot, raw_points)
+				VALUES (9101, 192, 0, 0, ?, 0)`, validSnapshot)
+			cfg, err := mysql.ParseDSN(os.Getenv(testDSNEnv))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.MultiStatements = true
+			db, err := sql.Open("mysql", cfg.FormatDSN())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			_, err = db.ExecContext(context.Background(), string(script))
+			if (err == nil) != tt.valid {
+				t.Fatalf("migration error = %v, valid = %v", err, tt.valid)
+			}
+			var snapshot string
+			if err := store.db.QueryRow("SELECT rule_snapshot FROM carbon_record WHERE trip_id = 9100").Scan(&snapshot); err != nil {
+				t.Fatal(err)
+			}
+			if !tt.valid && snapshot != tt.snapshot {
+				t.Fatalf("invalid snapshot changed: %q", snapshot)
+			}
+			if !tt.valid {
+				if err := store.db.QueryRow("SELECT rule_snapshot FROM carbon_record WHERE trip_id = 9101").Scan(&snapshot); err != nil || snapshot != validSnapshot {
+					t.Fatalf("valid snapshot changed after failure: %q, err=%v", snapshot, err)
+				}
+			}
+			if tt.valid && !strings.Contains(snapshot, `"rawPoints": `+tt.want) {
+				t.Fatalf("unexpected JSON snapshot: %q", snapshot)
+			}
+		})
+	}
+}
 
 func TestStartOfDay(t *testing.T) {
 	loc := time.FixedZone("CST", 8*60*60)
@@ -55,6 +117,37 @@ func TestCreateTripConcurrentDailyCap(t *testing.T) {
 		testAccountID, startOfDay(time.Now()), startOfDay(time.Now()).AddDate(0, 0, 1))
 	if total != 500 {
 		t.Fatalf("当日发放积分 = %d，期望 500", total)
+	}
+	assertBatchLedgerBalanced(t, store.db)
+}
+
+func TestCreateTripConcurrentDuplicate(t *testing.T) {
+	store := newTestStore(t)
+	input := app.CreateTripInput{
+		UserID: testUserID, Mode: "walk", DistanceKm: 10,
+		TraveledAt: time.Now().Add(-time.Minute).UTC().Truncate(time.Millisecond),
+	}
+	type result struct {
+		trip app.Trip
+		err  error
+	}
+	start := make(chan struct{})
+	results := make(chan result, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			trip, err := store.CreateTrip(context.Background(), input)
+			results <- result{trip, err}
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	if first.err != nil || second.err != nil || first.trip.ID == "" || first.trip.ID != second.trip.ID {
+		t.Fatalf("并发重放结果不一致: %+v, %+v", first, second)
+	}
+	if got := mustQueryInt(t, store.db, "SELECT COUNT(*) FROM trip_record WHERE user_id = ? AND trip_hash = ?",
+		input.UserID, hashTrip(input.UserID, input.Mode, input.DistanceKm, input.TraveledAt)); got != 1 {
+		t.Fatalf("行程数 = %d，期望 1", got)
 	}
 	assertBatchLedgerBalanced(t, store.db)
 }

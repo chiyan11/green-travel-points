@@ -32,7 +32,7 @@ var txnReason = map[string]string{
 //
 // 口径：
 //   - balance / frozen / total_saved_g 取 point_account 快照；
-//   - earnedThisMonth / earnedToday 统计 point_txn 中正数入账（含 TRAVEL / ADJUST）；
+//   - earnedThisMonth / earnedToday 统计服务器自然月 / 自然日的行程积分；
 //   - dailyCap 取 sys_config.daily_points_cap，0 表示不限制。
 func (s *Store) Summary(ctx context.Context, userID int64) (app.PointsSummary, error) {
 	out := app.PointsSummary{DailyCap: s.dailyCap(ctx)}
@@ -53,13 +53,17 @@ func (s *Store) Summary(ctx context.Context, userID int64) (app.PointsSummary, e
 	out.Available = balance - frozen
 	out.TotalCarbonSavedGrams = totalSaved
 
+	now := time.Now()
+	today := startOfDay(now)
+	month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
 	err = s.db.QueryRowContext(ctx,
 		`SELECT
-		   COALESCE(SUM(CASE WHEN t.occurred_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01') THEN t.amount END), 0),
-		   COALESCE(SUM(CASE WHEN t.occurred_at >= CURDATE() THEN t.amount END), 0)
+		   COALESCE(SUM(CASE WHEN t.occurred_at >= ? AND t.occurred_at < ? THEN t.amount END), 0),
+		   COALESCE(SUM(CASE WHEN t.occurred_at >= ? AND t.occurred_at < ? THEN t.amount END), 0)
 		 FROM point_txn t
 		 JOIN point_account a ON a.id = t.account_id
-		 WHERE a.user_id = ? AND t.amount > 0 AND t.txn_type <> 'REFUND'`, userID,
+		 WHERE a.user_id = ? AND t.amount > 0 AND t.txn_type = 'TRAVEL'`,
+		month, month.AddDate(0, 1, 0), today, today.AddDate(0, 0, 1), userID,
 	).Scan(&out.EarnedThisMonth, &out.EarnedToday)
 	if err != nil {
 		return out, err
@@ -144,7 +148,7 @@ func (s *Store) DailyCarbon(ctx context.Context, userID int64, days int) ([]app.
 		days = 365
 	}
 	now := time.Now()
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	today := startOfDay(now)
 	start := today.AddDate(0, 0, -(days - 1))
 
 	rows, err := s.db.QueryContext(ctx,
@@ -233,7 +237,30 @@ func placeholders(n int) string {
 //   - 过期量即 batch.remaining：批次置 EXPIRED 并归零，写 EXPIRE 反向流水与 point_batch_txn；
 //   - 全程单事务，锁顺序 account → batch（与 CreateOrder 一致，避免交叉死锁）；
 //   - 正常数据下结束后 Σpoint_account.balance 与 Σpoint_batch.remaining(ACTIVE) 仍然相等。
-func (s *Store) ExpirePoints(ctx context.Context) (app.ExpireResult, error) {
+func (s *Store) ExpirePoints(ctx context.Context, operatorID int64, reason string) (app.ExpireResult, error) {
+	if operatorID <= 0 {
+		return app.ExpireResult{}, fmt.Errorf("%w: 缺少操作人", app.ErrInvalidInput)
+	}
+	reason = strings.TrimSpace(reason)
+	if err := app.ValidateAuditReason(reason); err != nil {
+		return app.ExpireResult{}, fmt.Errorf("%w: reason 必填且不超过 255 字", app.ErrInvalidInput)
+	}
+	return s.expirePoints(ctx, operatorID, reason)
+}
+
+// systemExpireOperator 是后台定时清算在审计里使用的操作人（0 表示系统）。
+const systemExpireOperator int64 = 0
+
+// systemExpireReason 是后台定时清算写入审计的固定理由。
+const systemExpireReason = "系统定时清算过期积分"
+
+// ExpirePointsSystem 供后台定时任务调用：操作人记为 0（系统），理由固定，
+// 其余逻辑与手动清算完全一致（同一事务、同一套审计）。
+func (s *Store) ExpirePointsSystem(ctx context.Context) (app.ExpireResult, error) {
+	return s.expirePoints(ctx, systemExpireOperator, systemExpireReason)
+}
+
+func (s *Store) expirePoints(ctx context.Context, operatorID int64, reason string) (app.ExpireResult, error) {
 	out := app.ExpireResult{}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -249,6 +276,7 @@ func (s *Store) ExpirePoints(ctx context.Context) (app.ExpireResult, error) {
 	}
 
 	now := time.Now()
+	var balanceBefore, balanceAfter int64
 	for _, accountID := range accountIDs {
 		var balance int64
 		err := tx.QueryRowContext(ctx,
@@ -259,6 +287,7 @@ func (s *Store) ExpirePoints(ctx context.Context) (app.ExpireResult, error) {
 		if err != nil {
 			return out, err
 		}
+		balanceBefore += balance
 
 		batches, err := lockExpiredBatches(ctx, tx, accountID)
 		if err != nil {
@@ -312,6 +341,24 @@ func (s *Store) ExpirePoints(ctx context.Context) (app.ExpireResult, error) {
 				return out, err
 			}
 			out.Accounts++
+		}
+		balanceAfter += balance
+	}
+
+	// 过期清算是资金动作，必须留审计（BR-14）：操作人、理由、涉及批次数与总积分。
+	// 没有批次被清算时不写审计，避免定时任务把日志刷满。
+	if out.Batches > 0 {
+		if _, err := writeAudit(ctx, tx, auditEntry{
+			operatorID:  operatorID,
+			action:      "POINTS_EXPIRE",
+			targetType:  "points_expire",
+			targetKey:   fmt.Sprintf("batches=%d;accounts=%d", out.Batches, out.Accounts),
+			amount:      out.Points,
+			beforeValue: strconv.FormatInt(balanceBefore, 10),
+			afterValue:  strconv.FormatInt(balanceAfter, 10),
+			reason:      reason,
+		}); err != nil {
+			return out, err
 		}
 	}
 

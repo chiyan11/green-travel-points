@@ -303,6 +303,8 @@ go run ./cmd/server              # 默认监听 :8080
 
 ```powershell
 $env:DB_DSN = "root:root@tcp(127.0.0.1:3306)/green_travel_points?parseTime=true&loc=Local&charset=utf8mb4"
+# 需要后台定时清算过期积分时再加一行（默认关闭；最短 1m，非法值会拒绝启动）
+$env:POINTS_EXPIRE_INTERVAL = "30m"
 ```
 
 无数据库时服务仍可启动（启动日志只 Warn）：`/healthz` 返回 200，`/readyz` 返回 503，便于前端先联调。
@@ -370,6 +372,8 @@ pwsh -File .\scripts\verify.ps1
 | **基准 EF_base** | **192** | 燃油私家车人均排放口径 |
 
 可调参数存 `sys_config`、排放因子存 `travel_mode`，**业务代码不硬编码**；默认值与 `domain.DefaultPointsRule()` 一致（100 g = 1 分、单日上限 500 分、单次距离 0.1–100 km）。
+
+积分概览中的今日和本月获得按服务端所在时区的自然日、自然月统计，仅包含行程发放，不包含人工调账或退款。行程积分与碳记录使用应用时间写入；已有历史数据需先核对原数据库时区。
 
 **5 条不变量**（写进测试断言）
 

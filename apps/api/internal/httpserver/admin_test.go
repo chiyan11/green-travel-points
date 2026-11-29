@@ -34,7 +34,9 @@ type fakeAdmin struct {
 	adjust       app.AdjustResult
 	audits       app.Page[app.AuditLog]
 	transition   func(id int64, to, reason string) (app.Order, error)
-	updateConfig func(operatorID int64, updates []app.ConfigUpdate) ([]app.ConfigItem, error)
+	cancelOrder  func(operatorID, orderID int64, reason string) (app.Order, error)
+	expireFn     func(operatorID int64, reason string) (app.ExpireResult, error)
+	updateConfig func(operatorID int64, reason string, updates []app.ConfigUpdate) ([]app.ConfigItem, error)
 	updateMode   func(operatorID int64, code string, in app.TravelModeUpdate) (app.TravelMode, error)
 	adjustFn     func(operatorID int64, in app.AdjustPointsInput) (app.AdjustResult, error)
 	auditFn      func(q app.AuditQuery) (app.Page[app.AuditLog], error)
@@ -77,9 +79,9 @@ func (f fakeAdmin) ListConfig(context.Context) ([]app.ConfigItem, error) {
 	return f.config, f.err
 }
 
-func (f fakeAdmin) UpdateConfig(_ context.Context, operatorID int64, updates []app.ConfigUpdate) ([]app.ConfigItem, error) {
+func (f fakeAdmin) UpdateConfig(_ context.Context, operatorID int64, reason string, updates []app.ConfigUpdate) ([]app.ConfigItem, error) {
 	if f.updateConfig != nil {
-		return f.updateConfig(operatorID, updates)
+		return f.updateConfig(operatorID, reason, updates)
 	}
 	return f.config, f.err
 }
@@ -91,8 +93,18 @@ func (f fakeAdmin) UpdateTravelMode(_ context.Context, operatorID int64, code st
 	return f.mode, f.err
 }
 
-func (f fakeAdmin) ExpirePoints(context.Context) (app.ExpireResult, error) {
+func (f fakeAdmin) ExpirePoints(_ context.Context, operatorID int64, reason string) (app.ExpireResult, error) {
+	if f.expireFn != nil {
+		return f.expireFn(operatorID, reason)
+	}
 	return f.expire, f.err
+}
+
+func (f fakeAdmin) AdminCancelOrder(_ context.Context, operatorID, orderID int64, reason string) (app.Order, error) {
+	if f.cancelOrder != nil {
+		return f.cancelOrder(operatorID, orderID, reason)
+	}
+	return app.Order{ID: orderID, Status: "CANCELLED", CancelReason: reason}, f.err
 }
 
 func (f fakeAdmin) AdjustPoints(_ context.Context, operatorID int64, in app.AdjustPointsInput) (app.AdjustResult, error) {
@@ -282,7 +294,7 @@ func TestAdminListConfig(t *testing.T) {
 func TestAdminUpdateConfigForbidden(t *testing.T) {
 	h := newAdminRouter(fakeAdmin{}, fakeRoles{role: "CITIZEN"})
 	rec, env := doJSON(t, h, http.MethodPut, "/api/v1/admin/config",
-		`{"items":[{"key":"daily_points_cap","value":"10"}]}`,
+		`{"reason":"调低上限","items":[{"key":"daily_points_cap","value":"10"}]}`,
 		map[string]string{"X-User-Id": "1001"})
 	if rec.Code != http.StatusForbidden || env.Code != CodeForbidden {
 		t.Fatalf("期望 403/FORBIDDEN，实际 %d/%s", rec.Code, env.Code)
@@ -292,20 +304,25 @@ func TestAdminUpdateConfigForbidden(t *testing.T) {
 func TestAdminUpdateConfigOK(t *testing.T) {
 	var got []app.ConfigUpdate
 	var gotOperator int64
-	admin := fakeAdmin{updateConfig: func(operatorID int64, updates []app.ConfigUpdate) ([]app.ConfigItem, error) {
+	var gotReason string
+	admin := fakeAdmin{updateConfig: func(operatorID int64, reason string, updates []app.ConfigUpdate) ([]app.ConfigItem, error) {
 		gotOperator = operatorID
+		gotReason = reason
 		got = updates
 		return []app.ConfigItem{{Key: "daily_points_cap", Value: "10", ValueType: "int"}}, nil
 	}}
 	h := newAdminRouter(admin, fakeRoles{role: "ADMIN"})
 	rec, env := doJSON(t, h, http.MethodPut, "/api/v1/admin/config",
-		`{"items":[{"key":"daily_points_cap","value":"10"}]}`,
+		`{"reason":"答辩前调低上限","items":[{"key":"daily_points_cap","value":"10"}]}`,
 		map[string]string{"X-User-Id": "1002"})
 	if rec.Code != http.StatusOK || env.Code != CodeOK {
 		t.Fatalf("期望 200/OK，实际 %d/%s", rec.Code, env.Code)
 	}
 	if gotOperator != 1002 {
 		t.Fatalf("操作人透传错误：got %d, 期望 1002（审计要用）", gotOperator)
+	}
+	if gotReason != "答辩前调低上限" {
+		t.Fatalf("reason 透传错误：got %q", gotReason)
 	}
 	if len(got) != 1 || got[0].Key != "daily_points_cap" || got[0].Value != "10" {
 		t.Fatalf("透传入参不符: %+v", got)
@@ -322,11 +339,13 @@ func TestAdminUpdateConfigOK(t *testing.T) {
 func TestAdminUpdateConfigInvalidBody(t *testing.T) {
 	h := newAdminRouter(fakeAdmin{}, fakeRoles{role: "ADMIN"})
 	cases := []string{
-		`{"items":[]}`,                                                    // 空批次
-		`{"items":[{"key":"","value":"10"}]}`,                             // 缺 key
-		`{"items":[{"key":"daily_points_cap","value":""}]}`,               // 缺 value
-		`{"items":[{"key":"daily_points_cap","value":"10","extra":1}]}`,   // 未知字段
-		`{"items":[{"key":"daily_points_cap","value":"10"}],"unknown":1}`, // 未知顶层字段
+		`{"items":[{"key":"daily_points_cap","value":"10"}]}`,                           // 缺 reason
+		`{"reason":"  ","items":[{"key":"daily_points_cap","value":"10"}]}`,             // reason 全空格
+		`{"reason":"调低","items":[]}`,                                                    // 空批次
+		`{"reason":"调低","items":[{"key":"","value":"10"}]}`,                             // 缺 key
+		`{"reason":"调低","items":[{"key":"daily_points_cap","value":""}]}`,               // 缺 value
+		`{"reason":"调低","items":[{"key":"daily_points_cap","value":"10","extra":1}]}`,   // 未知字段
+		`{"reason":"调低","items":[{"key":"daily_points_cap","value":"10"}],"unknown":1}`, // 未知顶层字段
 	}
 	for _, body := range cases {
 		rec, env := doJSON(t, h, http.MethodPut, "/api/v1/admin/config", body,
@@ -338,12 +357,12 @@ func TestAdminUpdateConfigInvalidBody(t *testing.T) {
 }
 
 func TestAdminUpdateConfigUnknownKey(t *testing.T) {
-	admin := fakeAdmin{updateConfig: func(int64, []app.ConfigUpdate) ([]app.ConfigItem, error) {
+	admin := fakeAdmin{updateConfig: func(int64, string, []app.ConfigUpdate) ([]app.ConfigItem, error) {
 		return nil, fmt.Errorf("%w: 未知参数键 nope", app.ErrInvalidInput)
 	}}
 	h := newAdminRouter(admin, fakeRoles{role: "ADMIN"})
 	rec, env := doJSON(t, h, http.MethodPut, "/api/v1/admin/config",
-		`{"items":[{"key":"nope","value":"1"}]}`, map[string]string{"X-User-Id": "1002"})
+		`{"reason":"试改未知键","items":[{"key":"nope","value":"1"}]}`, map[string]string{"X-User-Id": "1002"})
 	if rec.Code != http.StatusBadRequest || env.Code != CodeInvalidArgument {
 		t.Fatalf("期望 400/INVALID_ARGUMENT，实际 %d/%s", rec.Code, env.Code)
 	}
@@ -357,11 +376,14 @@ func TestAdminUpdateTravelModeOK(t *testing.T) {
 		if in.EFActual == nil || *in.EFActual != 50 {
 			t.Fatalf("efActual 未透传: %+v", in)
 		}
+		if in.Reason != "公交因子按实测调整" {
+			t.Fatalf("reason 未透传: %q", in.Reason)
+		}
 		return app.TravelMode{Code: code, Name: "公交", EFBase: 192, EFActual: 50, Enabled: true}, nil
 	}}
 	h := newAdminRouter(admin, fakeRoles{role: "ADMIN"})
 	rec, env := doJSON(t, h, http.MethodPut, "/api/v1/admin/travel-modes/bus",
-		`{"efActual":50}`, map[string]string{"X-User-Id": "1002"})
+		`{"reason":"公交因子按实测调整","efActual":50}`, map[string]string{"X-User-Id": "1002"})
 	if rec.Code != http.StatusOK || env.Code != CodeOK {
 		t.Fatalf("期望 200/OK，实际 %d/%s", rec.Code, env.Code)
 	}
@@ -377,11 +399,12 @@ func TestAdminUpdateTravelModeOK(t *testing.T) {
 func TestAdminUpdateTravelModeInvalid(t *testing.T) {
 	h := newAdminRouter(fakeAdmin{}, fakeRoles{role: "ADMIN"})
 	cases := []string{
-		`{}`,                       // 空更新
-		`{"efActual":-1}`,          // 负排放因子
-		`{"efBase":0}`,             // 基准因子必须为正
-		`{"name":"  "}`,            // 空名称
-		`{"efActual":1,"foo":"x"}`, // 未知字段
+		`{"efActual":1}`,                         // 缺 reason
+		`{"reason":"调整"}`,                        // 空更新
+		`{"reason":"调整","efActual":-1}`,          // 负排放因子
+		`{"reason":"调整","efBase":0}`,             // 基准因子必须为正
+		`{"reason":"调整","name":"  "}`,            // 空名称
+		`{"reason":"调整","efActual":1,"foo":"x"}`, // 未知字段
 	}
 	for _, body := range cases {
 		rec, env := doJSON(t, h, http.MethodPut, "/api/v1/admin/travel-modes/bus", body,
@@ -398,7 +421,7 @@ func TestAdminUpdateTravelModeNotFound(t *testing.T) {
 	}}
 	h := newAdminRouter(admin, fakeRoles{role: "ADMIN"})
 	rec, env := doJSON(t, h, http.MethodPut, "/api/v1/admin/travel-modes/hoverboard",
-		`{"enabled":false}`, map[string]string{"X-User-Id": "1002"})
+		`{"reason":"下线旧出行方式","enabled":false}`, map[string]string{"X-User-Id": "1002"})
 	if rec.Code != http.StatusNotFound || env.Code != CodeNotFound {
 		t.Fatalf("期望 404/NOT_FOUND，实际 %d/%s", rec.Code, env.Code)
 	}
@@ -407,10 +430,16 @@ func TestAdminUpdateTravelModeNotFound(t *testing.T) {
 // ---------- P3-3 积分过期清算 ----------
 
 func TestAdminExpirePointsOK(t *testing.T) {
-	admin := fakeAdmin{expire: app.ExpireResult{Batches: 2, Points: 150, Accounts: 1}}
+	var gotOperator int64
+	var gotReason string
+	admin := fakeAdmin{expireFn: func(operatorID int64, reason string) (app.ExpireResult, error) {
+		gotOperator = operatorID
+		gotReason = reason
+		return app.ExpireResult{Batches: 2, Points: 150, Accounts: 1}, nil
+	}}
 	h := newAdminRouter(admin, fakeRoles{role: "ADMIN"})
-	rec, env := doJSON(t, h, http.MethodPost, "/api/v1/admin/points/expire", "",
-		map[string]string{"X-User-Id": "1002"})
+	rec, env := doJSON(t, h, http.MethodPost, "/api/v1/admin/points/expire",
+		`{"reason":"月末清算过期积分"}`, map[string]string{"X-User-Id": "1002"})
 	if rec.Code != http.StatusOK || env.Code != CodeOK {
 		t.Fatalf("期望 200/OK，实际 %d/%s", rec.Code, env.Code)
 	}
@@ -420,6 +449,20 @@ func TestAdminExpirePointsOK(t *testing.T) {
 	}
 	if res.Batches != 2 || res.Points != 150 || res.Accounts != 1 {
 		t.Fatalf("清算结果不符: %+v", res)
+	}
+	if gotOperator != 1002 || gotReason != "月末清算过期积分" {
+		t.Fatalf("操作人/理由未透传: operator=%d reason=%q", gotOperator, gotReason)
+	}
+}
+
+func TestAdminExpirePointsRequiresReason(t *testing.T) {
+	h := newAdminRouter(fakeAdmin{}, fakeRoles{role: "ADMIN"})
+	for _, body := range []string{"", `{"reason":"  "}`} {
+		rec, env := doJSON(t, h, http.MethodPost, "/api/v1/admin/points/expire", body,
+			map[string]string{"X-User-Id": "1002"})
+		if rec.Code != http.StatusBadRequest || env.Code != CodeInvalidArgument {
+			t.Fatalf("body=%q 期望 400/INVALID_ARGUMENT，实际 %d/%s", body, rec.Code, env.Code)
+		}
 	}
 }
 
@@ -434,8 +477,8 @@ func TestAdminExpirePointsForbidden(t *testing.T) {
 
 func TestAdminExpirePointsInternalError(t *testing.T) {
 	h := newAdminRouter(fakeAdmin{err: errors.New("db down")}, fakeRoles{role: "ADMIN"})
-	rec, env := doJSON(t, h, http.MethodPost, "/api/v1/admin/points/expire", "",
-		map[string]string{"X-User-Id": "1002"})
+	rec, env := doJSON(t, h, http.MethodPost, "/api/v1/admin/points/expire",
+		`{"reason":"月末清算"}`, map[string]string{"X-User-Id": "1002"})
 	if rec.Code != http.StatusInternalServerError || env.Code != CodeInternal {
 		t.Fatalf("期望 500/INTERNAL，实际 %d/%s", rec.Code, env.Code)
 	}
@@ -481,6 +524,8 @@ func TestAdminAdjustPointsInvalid(t *testing.T) {
 		`{"userId":1001,"amount":10}`,                        // 缺理由（BR-14 必填）
 		`{"userId":0,"amount":10,"reason":"缺用户"}`,            // 缺 userId
 		`{"userId":1001,"amount":10,"reason":"x","extra":1}`, // 未知字段
+		`{"userId":1001,"amount":1000001,"reason":"超上限"}`,    // 单笔上限 1,000,000
+		`{"userId":1001,"amount":-1000001,"reason":"超下限"}`,   // 单笔下限 -1,000,000
 	}
 	for _, body := range cases {
 		rec, env := doJSON(t, h, http.MethodPost, "/api/v1/admin/points/adjust", body,
@@ -604,5 +649,86 @@ func TestAdminUpdateProductValidation(t *testing.T) {
 		map[string]string{"X-User-Id": "1"})
 	if rec.Code != http.StatusBadRequest || env.Code != CodeInvalidArgument {
 		t.Fatalf("期望 400/INVALID_ARGUMENT，实际 %d/%s", rec.Code, env.Code)
+	}
+}
+
+// ---------- P2-21 运营取消订单 ----------
+
+func TestAdminCancelOrderOK(t *testing.T) {
+	var gotOperator, gotOrderID int64
+	var gotReason string
+	admin := fakeAdmin{cancelOrder: func(operatorID, orderID int64, reason string) (app.Order, error) {
+		gotOperator, gotOrderID, gotReason = operatorID, orderID, reason
+		return app.Order{ID: orderID, Status: "CANCELLED", CancelReason: reason}, nil
+	}}
+	h := newAdminRouter(admin, fakeRoles{role: "ADMIN"})
+	rec, env := doJSON(t, h, http.MethodPost, "/api/v1/admin/orders/55/cancel",
+		`{"reason":"用户申请退款"}`, map[string]string{"X-User-Id": "1002"})
+	if rec.Code != http.StatusOK || env.Code != CodeOK {
+		t.Fatalf("期望 200/OK，实际 %d/%s", rec.Code, env.Code)
+	}
+	if gotOperator != 1002 || gotOrderID != 55 || gotReason != "用户申请退款" {
+		t.Fatalf("入参透传不符: operator=%d order=%d reason=%q", gotOperator, gotOrderID, gotReason)
+	}
+	var order app.Order
+	if err := json.Unmarshal(env.Data, &order); err != nil {
+		t.Fatalf("解析 data 失败: %v", err)
+	}
+	if order.Status != "CANCELLED" || order.CancelReason != "用户申请退款" {
+		t.Fatalf("返回订单不符: %+v", order)
+	}
+}
+
+func TestAdminCancelOrderInvalid(t *testing.T) {
+	h := newAdminRouter(fakeAdmin{}, fakeRoles{role: "ADMIN"})
+	cases := []struct{ path, body string }{
+		{"/api/v1/admin/orders/abc/cancel", `{"reason":"退款"}`},      // 订单 id 非法
+		{"/api/v1/admin/orders/0/cancel", `{"reason":"退款"}`},        // 订单 id 必须为正
+		{"/api/v1/admin/orders/55/cancel", ""},                      // 缺 reason
+		{"/api/v1/admin/orders/55/cancel", `{"reason":"  "}`},       // reason 全空格
+		{"/api/v1/admin/orders/55/cancel", `{"reason":"退款","x":1}`}, // 未知字段
+	}
+	for _, tc := range cases {
+		rec, env := doJSON(t, h, http.MethodPost, tc.path, tc.body,
+			map[string]string{"X-User-Id": "1002"})
+		if rec.Code != http.StatusBadRequest || env.Code != CodeInvalidArgument {
+			t.Fatalf("%s body=%q 期望 400/INVALID_ARGUMENT，实际 %d/%s", tc.path, tc.body, rec.Code, env.Code)
+		}
+	}
+}
+
+func TestAdminCancelOrderIllegalTransition(t *testing.T) {
+	admin := fakeAdmin{cancelOrder: func(int64, int64, string) (app.Order, error) {
+		return app.Order{}, app.ErrIllegalTransition
+	}}
+	h := newAdminRouter(admin, fakeRoles{role: "ADMIN"})
+	rec, env := doJSON(t, h, http.MethodPost, "/api/v1/admin/orders/55/cancel",
+		`{"reason":"已完成的单不能退"}`, map[string]string{"X-User-Id": "1002"})
+	if rec.Code != http.StatusConflict || env.Code != CodeIllegalTransition {
+		t.Fatalf("期望 409/ILLEGAL_TRANSITION，实际 %d/%s", rec.Code, env.Code)
+	}
+}
+
+func TestAdminCancelOrderForbidden(t *testing.T) {
+	h := newAdminRouter(fakeAdmin{}, fakeRoles{role: "CITIZEN"})
+	rec, env := doJSON(t, h, http.MethodPost, "/api/v1/admin/orders/55/cancel",
+		`{"reason":"越权退款"}`, map[string]string{"X-User-Id": "1001"})
+	if rec.Code != http.StatusForbidden || env.Code != CodeForbidden {
+		t.Fatalf("期望 403/FORBIDDEN，实际 %d/%s", rec.Code, env.Code)
+	}
+}
+
+func TestAdminAuditLogsRejectsInvalidOperator(t *testing.T) {
+	admin := fakeAdmin{auditFn: func(app.AuditQuery) (app.Page[app.AuditLog], error) {
+		t.Fatal("operatorId 非法时不应进入仓储层（0 等于不过滤）")
+		return app.Page[app.AuditLog]{}, nil
+	}}
+	h := newAdminRouter(admin, fakeRoles{role: "ADMIN"})
+	for _, raw := range []string{"abc", "0", "-3", "1.5"} {
+		rec, env := doJSON(t, h, http.MethodGet, "/api/v1/admin/audit-logs?operatorId="+raw, "",
+			map[string]string{"X-User-Id": "1002"})
+		if rec.Code != http.StatusBadRequest || env.Code != CodeInvalidArgument {
+			t.Fatalf("operatorId=%s 期望 400/INVALID_ARGUMENT，实际 %d/%s", raw, rec.Code, env.Code)
+		}
 	}
 }

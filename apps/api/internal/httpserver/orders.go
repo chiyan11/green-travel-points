@@ -44,6 +44,10 @@ func (h orderHandler) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	receiver := strings.TrimSpace(req.Receiver)
+	if err := app.ValidateOrderReceiver(receiver); err != nil {
+		Fail(w, http.StatusBadRequest, CodeInvalidArgument, "receiver 最长为 64 个字符")
+		return
+	}
 	if receiver == "" {
 		receiver = "本人"
 	}
@@ -99,6 +103,10 @@ func (h orderHandler) cancel(w http.ResponseWriter, r *http.Request) {
 	var req cancelOrderRequest
 	if err := decodeJSONOptional(w, r, &req); err != nil {
 		failDecode(w, err)
+		return
+	}
+	if err := app.ValidateOrderCancelReason(req.Reason); err != nil {
+		Fail(w, http.StatusBadRequest, CodeInvalidArgument, "reason 最长为 255 个字符")
 		return
 	}
 	order, err := h.store.CancelOrder(r.Context(), UserID(r.Context()), id, req.Reason)

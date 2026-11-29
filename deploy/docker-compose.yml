@@ -48,6 +48,7 @@ services:
       - ../db/migrations/000009_outbox_lease.up.sql:/docker-entrypoint-initdb.d/09_outbox_lease.sql:ro
       - ../db/migrations/000010_trip_raw_points.up.sql:/docker-entrypoint-initdb.d/10_trip_raw_points.sql:ro
       - ../db/migrations/000011_order_idem_per_user.up.sql:/docker-entrypoint-initdb.d/11_order_idem_per_user.sql:ro
+      - ../db/migrations/000012_audit_actions.up.sql:/docker-entrypoint-initdb.d/12_audit_actions.sql:ro
       # 迁移全部执行完再导种子（99 排最后）；SEED_ON_INIT=0 时脚本自行跳过。
       - ../db/seed/dev_demo.sql:/seed/dev_demo.sql:ro
       - ../db/seed/docker-init.sh:/docker-entrypoint-initdb.d/99_seed.sh:ro
@@ -67,6 +68,8 @@ services:
       APP_ENV: dev
       HTTP_ADDR: :8080
       DB_DSN: greentravel:greentravel@tcp(mysql:3306)/green_travel_points?parseTime=true&loc=Local&charset=utf8mb4
+      # 后台过期清算间隔；0 = 关闭常驻任务（只保留 /admin/points/expire 手动接口）。
+      POINTS_EXPIRE_INTERVAL: ${POINTS_EXPIRE_INTERVAL:-0}
     ports:
       - "${API_PORT:-8080}:8080"
     depends_on:
