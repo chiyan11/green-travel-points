@@ -303,6 +303,8 @@ go run ./cmd/server              # 默认监听 :8080
 
 ```powershell
 $env:DB_DSN = "root:root@tcp(127.0.0.1:3306)/green_travel_points?parseTime=true&loc=Local&charset=utf8mb4"
+# 需要后台定时清算过期积分时再加一行（默认关闭；最短 1m，非法值会拒绝启动）
+$env:POINTS_EXPIRE_INTERVAL = "30m"
 ```
 
 无数据库时服务仍可启动（启动日志只 Warn）：`/healthz` 返回 200，`/readyz` 返回 503，便于前端先联调。
