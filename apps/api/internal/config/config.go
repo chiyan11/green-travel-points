@@ -25,6 +25,10 @@ type Config struct {
 	DBMaxOpenConns     int
 	DBMaxIdleConns     int
 	DBConnMaxLifetime  time.Duration
+
+	// PointsExpireInterval 是后台过期清算的触发间隔；0 表示不启动常驻任务，
+	// 只保留 POST /api/v1/admin/points/expire 手动清算。
+	PointsExpireInterval time.Duration
 }
 
 // DefaultDatabaseDSN 与 deploy/docker-compose.yml 中的 MySQL 服务保持一致。
@@ -61,6 +65,20 @@ func Load() (Config, error) {
 	}
 	if cfg.Env != "dev" && cfg.AuthAllowDevHeader {
 		return Config{}, fmt.Errorf("config: 仅 APP_ENV=dev 时允许开启 AUTH_ALLOW_DEV_HEADER")
+	}
+	// 过期清算是运维开关，拼错（比如 1h30）不能静默当成 0 关掉，这里严格解析。
+	if raw := os.Getenv("POINTS_EXPIRE_INTERVAL"); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("config: POINTS_EXPIRE_INTERVAL 无法解析（%q），示例 30m、1h", raw)
+		}
+		cfg.PointsExpireInterval = d
+	}
+	if cfg.PointsExpireInterval < 0 {
+		return Config{}, fmt.Errorf("config: POINTS_EXPIRE_INTERVAL 不能为负数（0 表示关闭）")
+	}
+	if cfg.PointsExpireInterval > 0 && cfg.PointsExpireInterval < time.Minute {
+		return Config{}, fmt.Errorf("config: POINTS_EXPIRE_INTERVAL 最短 1m（0 表示关闭）")
 	}
 	return cfg, nil
 }

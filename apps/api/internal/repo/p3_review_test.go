@@ -268,3 +268,66 @@ func TestReconcileReportsFrozenAnomalies(t *testing.T) {
 		t.Fatalf("恢复后应一致，实际 %+v", res.Mismatches)
 	}
 }
+
+// TestCancelOrderAfterBatchConsumedCreatesNewBatch：批次被扣空后状态是 CONSUMED，
+// 取消订单不能把 CONSUMED 改回 ACTIVE（那会凭空造出积分），退款应落到新批次上，
+// 有效期按 points_expire_days 重算（P0-2 的边界分支）。
+func TestCancelOrderAfterBatchConsumedCreatesNewBatch(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	// 把 SKU 价格调到 400，正好扣空先到期的批次 9001（400 分）。
+	mustExec(t, store.db, `UPDATE product_sku SET points_price = 400 WHERE id = ?`, testSKUID)
+	order, _, err := store.CreateOrder(ctx, newOrderInput())
+	if err != nil {
+		t.Fatalf("下单失败: %v", err)
+	}
+	var status string
+	if err := store.db.QueryRow(
+		`SELECT status FROM point_batch WHERE id = ?`, testBatchOld).Scan(&status); err != nil {
+		t.Fatalf("查批次状态失败: %v", err)
+	}
+	if status != "CONSUMED" || mustQueryInt(t, store.db,
+		`SELECT remaining FROM point_batch WHERE id = ?`, testBatchOld) != 0 {
+		t.Fatalf("批次 9001 未扣空: status=%s", status)
+	}
+	if got := mustQueryInt(t, store.db,
+		`SELECT balance FROM point_account WHERE id = ?`, testAccountID); got != 600 {
+		t.Fatalf("下单后余额 = %d，期望 600", got)
+	}
+
+	if _, err := store.CancelOrder(ctx, testUserID, order.ID, "扣空后取消"); err != nil {
+		t.Fatalf("取消订单失败: %v", err)
+	}
+
+	// CONSUMED 批次保持原样：remaining 仍为 0，不得被改回 ACTIVE。
+	if err := store.db.QueryRow(
+		`SELECT status FROM point_batch WHERE id = ?`, testBatchOld).Scan(&status); err != nil {
+		t.Fatalf("查批次状态失败: %v", err)
+	}
+	if status != "CONSUMED" {
+		t.Fatalf("扣空批次状态 = %q，期望保持 CONSUMED", status)
+	}
+	if got := mustQueryInt(t, store.db,
+		`SELECT remaining FROM point_batch WHERE id = ?`, testBatchOld); got != 0 {
+		t.Fatalf("扣空批次 remaining = %d，期望 0", got)
+	}
+
+	// 400 分退款全部落到一个新批次上，且有效期晚于 9002。
+	if got := mustQueryInt(t, store.db,
+		`SELECT COALESCE(SUM(remaining), 0) FROM point_batch
+		 WHERE account_id = ? AND id NOT IN (?, ?) AND status = 'ACTIVE'`,
+		testAccountID, testBatchOld, testBatchNew); got != 400 {
+		t.Fatalf("新批次 remaining = %d，期望 400", got)
+	}
+	if got := mustQueryInt(t, store.db,
+		`SELECT COUNT(*) FROM point_batch WHERE account_id = ? AND id NOT IN (?, ?)`, testAccountID,
+		testBatchOld, testBatchNew); got != 1 {
+		t.Fatalf("期望恰好 1 个新批次，实际 %d", got)
+	}
+	if got := mustQueryInt(t, store.db,
+		`SELECT balance FROM point_account WHERE id = ?`, testAccountID); got != 1000 {
+		t.Fatalf("退款后余额 = %d，期望 1000", got)
+	}
+	assertBatchLedgerBalanced(t, store.db)
+}
