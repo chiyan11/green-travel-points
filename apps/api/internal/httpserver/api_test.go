@@ -317,6 +317,34 @@ func TestCreateOrderBadBody(t *testing.T) {
 	}
 }
 
+func TestOrderFieldLengths(t *testing.T) {
+	o := fakeOrders{
+		create: func(app.CreateOrderInput) (app.Order, bool, error) {
+			return app.Order{}, false, nil
+		},
+		cancel: func(int64, int64, string) (app.Order, error) {
+			return app.Order{}, nil
+		},
+	}
+	h := newTestRouter(nil, nil, o)
+	for _, tt := range []struct {
+		name, path, body string
+		status           int
+	}{
+		{"receiver limit", "/api/v1/orders", `{"productId":1,"receiver":"` + strings.Repeat("人", 64) + `"}`, http.StatusCreated},
+		{"receiver too long", "/api/v1/orders", `{"productId":1,"receiver":"` + strings.Repeat("人", 65) + `"}`, http.StatusBadRequest},
+		{"reason limit", "/api/v1/orders/3/cancel", `{"reason":"` + strings.Repeat("字", 255) + `"}`, http.StatusOK},
+		{"reason too long", "/api/v1/orders/3/cancel", `{"reason":"` + strings.Repeat("字", 256) + `"}`, http.StatusBadRequest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rec, env := doJSON(t, h, http.MethodPost, tt.path, tt.body, map[string]string{"X-User-Id": "7"})
+			if rec.Code != tt.status || (tt.status == http.StatusBadRequest && env.Code != CodeInvalidArgument) {
+				t.Fatalf("status=%d code=%s, want %d", rec.Code, env.Code, tt.status)
+			}
+		})
+	}
+}
+
 func TestCancelOrderIllegalTransition(t *testing.T) {
 	o := fakeOrders{cancel: func(_, _ int64, _ string) (app.Order, error) {
 		return app.Order{}, app.ErrIllegalTransition

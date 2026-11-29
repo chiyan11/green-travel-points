@@ -59,6 +59,37 @@ func TestCreateTripConcurrentDailyCap(t *testing.T) {
 	assertBatchLedgerBalanced(t, store.db)
 }
 
+func TestCreateTripConcurrentDuplicate(t *testing.T) {
+	store := newTestStore(t)
+	input := app.CreateTripInput{
+		UserID: testUserID, Mode: "walk", DistanceKm: 10,
+		TraveledAt: time.Now().Add(-time.Minute).UTC().Truncate(time.Millisecond),
+	}
+	type result struct {
+		trip app.Trip
+		err  error
+	}
+	start := make(chan struct{})
+	results := make(chan result, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			trip, err := store.CreateTrip(context.Background(), input)
+			results <- result{trip, err}
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	if first.err != nil || second.err != nil || first.trip.ID == "" || first.trip.ID != second.trip.ID {
+		t.Fatalf("并发重放结果不一致: %+v, %+v", first, second)
+	}
+	if got := mustQueryInt(t, store.db, "SELECT COUNT(*) FROM trip_record WHERE user_id = ? AND trip_hash = ?",
+		input.UserID, hashTrip(input.UserID, input.Mode, input.DistanceKm, input.TraveledAt)); got != 1 {
+		t.Fatalf("行程数 = %d，期望 1", got)
+	}
+	assertBatchLedgerBalanced(t, store.db)
+}
+
 func TestTripSnapshotAndHash(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	if hashTrip(1, "bus", 10.000001, now) == hashTrip(1, "bus", 10.000002, now) {
