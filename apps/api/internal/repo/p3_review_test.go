@@ -221,6 +221,54 @@ func TestExpirePointsWritesAudit(t *testing.T) {
 	}
 }
 
+// TestExpirePointsSystemWritesSystemAudit：后台常驻任务走同一段清算逻辑，
+// 审计必须记 operator_id=0（系统）与固定理由，且第二次（无批次）不重复写。
+func TestExpirePointsSystemWritesSystemAudit(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	mustExec(t, store.db,
+		`UPDATE point_batch SET expires_at = DATE_SUB(NOW(3), INTERVAL 1 DAY)`)
+	res, err := store.ExpirePointsSystem(ctx)
+	if err != nil {
+		t.Fatalf("系统过期清算失败: %v", err)
+	}
+	if res.Batches != 2 || res.Points != 1000 || res.Accounts != 1 {
+		t.Fatalf("清算结果不符: %+v", res)
+	}
+
+	var operator, amount int64
+	var action, targetKey, reason string
+	if err := store.db.QueryRow(
+		`SELECT operator_id, action, target_key, amount, reason
+		   FROM audit_log WHERE action = 'POINTS_EXPIRE'`,
+	).Scan(&operator, &action, &targetKey, &amount, &reason); err != nil {
+		t.Fatalf("查系统清算审计失败: %v", err)
+	}
+	if operator != 0 {
+		t.Fatalf("系统清算审计操作人应为 0，实际 %d", operator)
+	}
+	if amount != 1000 || !strings.Contains(targetKey, "batches=2") {
+		t.Fatalf("审计金额/对象不符: amount=%d key=%s", amount, targetKey)
+	}
+	if reason != "系统定时清算过期积分" {
+		t.Fatalf("系统清算审计理由不符: %q", reason)
+	}
+	if got := mustQueryInt(t, store.db,
+		`SELECT balance FROM point_account WHERE id = ?`, testAccountID); got != 0 {
+		t.Fatalf("清算后余额应为 0，实际 %d", got)
+	}
+
+	// 没有可清算批次时再跑一次：幂等成功且不新增审计（定时任务不该刷日志）。
+	if _, err := store.ExpirePointsSystem(ctx); err != nil {
+		t.Fatalf("第二次系统清算应幂等成功，实际 %v", err)
+	}
+	if got := mustQueryInt(t, store.db, `SELECT COUNT(*) FROM audit_log WHERE action = 'POINTS_EXPIRE'`); got != 1 {
+		t.Fatalf("空清算不应新增审计，实际 %d 条", got)
+	}
+	assertBatchLedgerBalanced(t, store.db)
+}
+
 // TestReconcileReportsFrozenAnomalies：冻结积分落到 [0, balance] 之外要被对账点名（P1-11）。
 func TestReconcileReportsFrozenAnomalies(t *testing.T) {
 	store := newTestStore(t)

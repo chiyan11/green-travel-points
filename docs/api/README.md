@@ -338,7 +338,7 @@ UPDATE user SET password_hash =
 
 `POST /api/v1/admin/points/expire` 手动触发（演示与运维用它，需管理员 Bearer + `reason`），返回：
 
-> 需要定时执行时设环境变量 `POINTS_EXPIRE_INTERVAL=30m`（Go duration，最短 `1m`，`0` = 关闭，默认关闭）。常驻任务与手动接口走同一段逻辑：审计 `operator_id=0`（系统）、`reason` 固定为「系统定时清算过期积分」，单次失败只记 warn 日志并在下一个周期重试。
+> 需要定时执行时设环境变量 `POINTS_EXPIRE_INTERVAL=30m`（Go duration，最短 `1m`，`0` = 关闭，默认关闭）。常驻任务与手动接口走同一段逻辑：审计 `operator_id=0`（系统）、`reason` 固定为「系统定时清算过期积分」，单次失败只记 warn 日志并在下一个周期重试。整轮清算是一个事务：某个账户账实不符（到期积分大于余额）会让该轮整体回滚并在下个周期重试，先按 `/admin/points/reconcile` 修数据再等自动清算。
 
 ```json
 {"batches": 1, "points": 1200, "accounts": 1}
