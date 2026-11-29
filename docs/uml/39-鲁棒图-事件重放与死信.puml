@@ -38,13 +38,14 @@ C2 --> E1 : dead_letter_at IS NOT NULL
 U --> B3 : 确认重放
 B3 --> C2 : replay(eventId)
 C2 --> E1 : 清空 dead_letter_at / attempts
-C2 --> E2 : INSERT 重放审计
+C2 --> E2 : 预留重放审计（当前接口仅重置状态）
 
 note bottom of C1
-  **实现状态：Worker 已实现，管理接口未实现**。
+  **实现状态：Worker 已实现，管理接口已实现**。
   Worker 轮询/退避/死信已在 eventbus + repo/outbox.go 落地；
-  当前没有死信查询/手动重放 HTTP 接口与后台页面，
-  C2 与 B1–B3 属目标态；E3 用于操作人审计。
+  管理端已提供死信查询与单条重放 HTTP 接口；
+  当前没有真实业务消费者，Worker 不随服务启动，
+  重放只把事件恢复为待投递状态。
 end note
 
 legend right

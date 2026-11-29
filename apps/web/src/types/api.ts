@@ -412,6 +412,46 @@ export type OrderStatus =
   | "COMPLETED"
   | "CANCELLED";
 
+export interface OutboxDeadLetter {
+  aggregateId: string;
+  aggregateType: string;
+  attempts: number;
+  /** @format date-time */
+  createdAt: string;
+  /** @format date-time */
+  deadLetterAt: string;
+  /** @format int64 */
+  id: number;
+  lastError: string;
+  payload: Record<string, any>;
+  topic: string;
+}
+
+export interface OutboxDeadLetterPage {
+  items: OutboxDeadLetter[];
+  page: number;
+  pageSize: number;
+  /** @format int64 */
+  total: number;
+}
+
+export interface OutboxDeadLetterPageResponse {
+  code: "OK";
+  data: OutboxDeadLetterPage;
+  message: string;
+}
+
+export interface OutboxReplayResponse {
+  code: "OK";
+  data: OutboxReplayResult;
+  message: string;
+}
+
+export interface OutboxReplayResult {
+  /** @format int64 */
+  id: number;
+}
+
 export interface PingResponse {
   code: "OK";
   data: PingResult;

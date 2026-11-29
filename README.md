@@ -143,14 +143,14 @@ flowchart LR
   + 更新 point_account + INSERT event_outbox(type=TripVerified, payload=...)
 Worker 实现支持轮询和重试，但业务消费者未接入前不启动，事件保持待投递。投递时逐条以短事务认领五分钟租约，提交后执行处理器；租约到期可能重复投递，消费者必须幂等。
   TripVerified → 更新碳减排统计 / 触发成就徽章 / 写排行榜
-  OrderPaid    → 扣减库存 / 通知商户 / 生成核销码
+  OrderCreated → 通知商户 / 生成核销码（待真实消费者接入）
 ```
 
-> **实现现状**：行程上报、下单 / 取消、运营流转都在各自事务里 `INSERT event_outbox`；Worker 具备短事务认领、指数退避和死信处理，事件进入死信后输出包含事件 ID、主题和次数的错误日志，但尚未接入外部告警平台。业务消费者尚未接入，当前不启动 Worker。事件主题已统一使用 `eventbus` 常量。
+> **实现现状**：行程上报、下单 / 取消、运营流转都在各自事务里 `INSERT event_outbox`；Worker 具备短事务认领、指数退避和死信处理，但真实业务消费者尚未接入，当前不启动 Worker。订单创建只写 `OrderCreated`，不会把 `PENDING` 订单误标为 `OrderPaid`。事件主题统一使用 `eventbus` 常量。
 
 ### Outbox 死信处理
 
-以下是数据库运维手册，不是已实现的管理接口。**当前服务未启动 Worker，也没有业务消费者**：重置死信只会让事件回到待投递状态，不会实际投递。订单创建事件目前使用 `OrderPaid`，但订单仍为 `PENDING`，不要据事件名称推断订单已支付。确认消费者、事件语义与部署方案后再安排投递；消费者必须按事件 ID 做幂等处理，避免租约过期或重放导致重复副作用。
+当前服务未启动 Worker，也没有业务消费者：重放只会让事件回到待投递状态，不会实际产生下游副作用。管理员可通过 `GET /api/v1/admin/outbox/dead-letters` 查询死信，通过 `POST /api/v1/admin/outbox/{id}/replay` 重置单条死信；消费者接入后必须按事件 ID 做幂等处理，避免租约过期或重放导致重复副作用。
 
 1. 先以只读方式确认连接的是目标数据库，查询死信；事件内容和错误信息可能包含敏感数据，应限制访问和传播。
 
@@ -191,7 +191,7 @@ Worker 实现支持轮询和重试，但业务消费者未接入前不启动，�
    -- 核对为 1 后执行 COMMIT；否则执行 ROLLBACK。
    ```
 
-5. 消费者和 Worker 启用后，按事件 ID 查询 `dispatched_at`、`attempts`、`last_error` 和 `dead_letter_at`，确认处理结果。SQL 手册不提供自动审计或重放接口，须保留人工操作记录。
+5. 消费者和 Worker 启用后，按事件 ID 查询 `dispatched_at`、`attempts`、`last_error` 和 `dead_letter_at`，确认处理结果。当前 HTTP 重放接口不替代消费者幂等与运维审批。
 
 选择 EDA 而非“经典分层同步调用”的理由、与其他架构方案的对比，写在 [设计规格说明书](docs/设计规格说明书.md) 的「2.1.1 架构决策与选型」（含候选方案对比、约束支持度与决策记录）；逻辑架构（包图）、物理架构（部署图）见 [docs/uml](docs/uml)。
 

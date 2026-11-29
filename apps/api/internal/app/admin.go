@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"strconv"
 	"strings"
@@ -218,9 +219,26 @@ type AdminStore interface {
 	AdjustPoints(ctx context.Context, operatorID int64, in AdjustPointsInput) (AdjustResult, error)
 	// ListAuditLogs 按操作人 / 动作 / 对象检索审计日志（UC-19）。
 	ListAuditLogs(ctx context.Context, q AuditQuery) (Page[AuditLog], error)
+	// ListDeadLetters 查询尚未成功投递的 Outbox 死信。
+	ListDeadLetters(ctx context.Context, page, pageSize int) (Page[OutboxDeadLetter], error)
+	// ReplayDeadLetter 仅重置已进入死信的事件，使其回到待投递状态。
+	ReplayDeadLetter(ctx context.Context, id int64) error
 	// AdminCancelOrder 由运营取消 PAID / SHIPPED 订单（UC-07 兜底）：
 	// 复用退款、批次回填与库存回补，并写 ORDER_CANCEL 审计。
 	AdminCancelOrder(ctx context.Context, operatorID, orderID int64, reason string) (Order, error)
+}
+
+// OutboxDeadLetter 是供管理员排障和人工重放使用的死信记录。
+type OutboxDeadLetter struct {
+	ID            int64           `json:"id"`
+	Topic         string          `json:"topic"`
+	AggregateType string          `json:"aggregateType"`
+	AggregateID   string          `json:"aggregateId"`
+	Payload       json.RawMessage `json:"payload"`
+	Attempts      int             `json:"attempts"`
+	LastError     string          `json:"lastError"`
+	DeadLetterAt  time.Time       `json:"deadLetterAt"`
+	CreatedAt     time.Time       `json:"createdAt"`
 }
 
 // configKeyNumericRules 是"取 0 或负值会让主链路失效"的参数语义约束：

@@ -690,6 +690,43 @@ paths:
                 $ref: '#/components/schemas/AuditLogPageResponse'
         '403':
           $ref: '#/components/responses/Forbidden'
+  /api/v1/admin/outbox/dead-letters:
+    get:
+      tags: [admin]
+      summary: 查询 Outbox 死信
+      description: 只返回已进入死信的事件，payload 保留原始 JSON。
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 死信分页
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutboxDeadLetterPageResponse'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/admin/outbox/{id}/replay:
+    post:
+      tags: [admin]
+      summary: 重放单条 Outbox 死信
+      description: 清除死信与租约状态，使事件回到待投递状态；不会直接执行下游业务副作用。
+      parameters:
+        - $ref: '#/components/parameters/PathID'
+      responses:
+        '200':
+          description: 重放已登记
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutboxReplayResponse'
+        '400':
+          $ref: '#/components/responses/InvalidArgument'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
   /api/v1/admin/config:
     get:
       tags: [admin]
@@ -1894,3 +1931,73 @@ components:
           type: string
         data:
           $ref: '#/components/schemas/AuditLogPage'
+    OutboxDeadLetter:
+      type: object
+      required: [id, topic, aggregateType, aggregateId, payload, attempts, lastError, deadLetterAt, createdAt]
+      properties:
+        id:
+          type: integer
+          format: int64
+        topic:
+          type: string
+        aggregateType:
+          type: string
+        aggregateId:
+          type: string
+        payload:
+          type: object
+          additionalProperties: true
+        attempts:
+          type: integer
+        lastError:
+          type: string
+        deadLetterAt:
+          type: string
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+    OutboxDeadLetterPage:
+      type: object
+      required: [items, page, pageSize, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/OutboxDeadLetter'
+        page:
+          type: integer
+        pageSize:
+          type: integer
+        total:
+          type: integer
+          format: int64
+    OutboxDeadLetterPageResponse:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: string
+          enum: [OK]
+        message:
+          type: string
+        data:
+          $ref: '#/components/schemas/OutboxDeadLetterPage'
+    OutboxReplayResult:
+      type: object
+      required: [id]
+      properties:
+        id:
+          type: integer
+          format: int64
+    OutboxReplayResponse:
+      type: object
+      required: [code, message, data]
+      properties:
+        code:
+          type: string
+          enum: [OK]
+        message:
+          type: string
+        data:
+          $ref: '#/components/schemas/OutboxReplayResult'
