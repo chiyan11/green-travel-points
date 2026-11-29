@@ -2,13 +2,75 @@ package repo
 
 import (
 	"context"
+	"database/sql"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+
 	"greentravelpoints/internal/app"
 	"greentravelpoints/internal/eventbus"
 )
+
+func TestSnapshotMigrationValidation(t *testing.T) {
+	script, err := os.ReadFile("../../../../db/migrations/000008_rule_snapshot_json.up.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, snapshot, want string
+		valid                bool
+	}{
+		{"normal", "carbon_per_point=100;daily_cap=500;raw_points=19;granted_points=12", "19", true},
+		{"zero", "carbon_per_point=100;daily_cap=0;raw_points=0;granted_points=0", "0", true},
+		{"missing", "carbon_per_point=100;daily_cap=500;granted_points=12", "", false},
+		{"invalid", "carbon_per_point=100;daily_cap=500;raw_points=abc;granted_points=12", "", false},
+		{"overflow", "carbon_per_point=100;daily_cap=500;raw_points=9223372036854775808;granted_points=12", "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newTestStore(t)
+			mustExec(t, store.db, `INSERT INTO carbon_record
+				(trip_id, ef_base, ef_actual, carbon_saved_g, rule_snapshot, raw_points)
+				VALUES (9100, 192, 0, 0, ?, 0)`, tt.snapshot)
+			const validSnapshot = "carbon_per_point=100;daily_cap=500;raw_points=19;granted_points=12"
+			mustExec(t, store.db, `INSERT INTO carbon_record
+				(trip_id, ef_base, ef_actual, carbon_saved_g, rule_snapshot, raw_points)
+				VALUES (9101, 192, 0, 0, ?, 0)`, validSnapshot)
+			cfg, err := mysql.ParseDSN(os.Getenv(testDSNEnv))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.MultiStatements = true
+			db, err := sql.Open("mysql", cfg.FormatDSN())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			_, err = db.ExecContext(context.Background(), string(script))
+			if (err == nil) != tt.valid {
+				t.Fatalf("migration error = %v, valid = %v", err, tt.valid)
+			}
+			var snapshot string
+			if err := store.db.QueryRow("SELECT rule_snapshot FROM carbon_record WHERE trip_id = 9100").Scan(&snapshot); err != nil {
+				t.Fatal(err)
+			}
+			if !tt.valid && snapshot != tt.snapshot {
+				t.Fatalf("invalid snapshot changed: %q", snapshot)
+			}
+			if !tt.valid {
+				if err := store.db.QueryRow("SELECT rule_snapshot FROM carbon_record WHERE trip_id = 9101").Scan(&snapshot); err != nil || snapshot != validSnapshot {
+					t.Fatalf("valid snapshot changed after failure: %q, err=%v", snapshot, err)
+				}
+			}
+			if tt.valid && !strings.Contains(snapshot, `"rawPoints": `+tt.want) {
+				t.Fatalf("unexpected JSON snapshot: %q", snapshot)
+			}
+		})
+	}
+}
 
 func TestStartOfDay(t *testing.T) {
 	loc := time.FixedZone("CST", 8*60*60)
