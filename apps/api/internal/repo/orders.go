@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
-	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -135,29 +135,51 @@ func (s *Store) CreateOrder(ctx context.Context, in app.CreateOrderInput) (app.O
 
 	newBalance := balance - price
 	now := time.Now()
-	orderNo := newOrderNo(now)
-	redeemCode := newRedeemCode()
 
-	res, err := tx.ExecContext(ctx,
-		`INSERT INTO redeem_order
-		   (order_no, user_id, product_id, sku_id, product_name, sku_name,
-		    points_spent, receiver, status, redeem_code, idempotency_key)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`,
-		orderNo, in.UserID, productID, skuID, productName, skuName,
-		price, in.Receiver, redeemCode, nullableString(in.IdempotencyKey))
-	if err != nil {
+	var orderID int64
+	var orderNo string
+	inserted := false
+	// 订单号/核销码由随机数生成，唯一键仍可能碰撞：最多重试 3 次，
+	// 幂等键冲突则按 BR-15 回读原订单。
+	for attempt := 0; attempt < 3; attempt++ {
+		orderNo, err = newOrderNo(now)
+		if err != nil {
+			return app.Order{}, false, err
+		}
+		redeemCode, cerr := newRedeemCode()
+		if cerr != nil {
+			return app.Order{}, false, cerr
+		}
+		res, ierr := tx.ExecContext(ctx,
+			`INSERT INTO redeem_order
+			   (order_no, user_id, product_id, sku_id, product_name, sku_name,
+			    points_spent, receiver, status, redeem_code, idempotency_key)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`,
+			orderNo, in.UserID, productID, skuID, productName, skuName,
+			price, in.Receiver, redeemCode, nullableString(in.IdempotencyKey))
+		if ierr == nil {
+			orderID, ierr = res.LastInsertId()
+			if ierr != nil {
+				return app.Order{}, false, ierr
+			}
+			inserted = true
+			break
+		}
 		// 并发下同一幂等键只会有一个成功，另一个回读原订单（BR-15）。
-		if isDuplicate(err) && in.IdempotencyKey != "" {
+		if isDuplicate(ierr) && in.IdempotencyKey != "" {
 			_ = tx.Rollback()
 			if o, ferr := s.findOrderByIdem(ctx, in.UserID, in.IdempotencyKey); ferr == nil {
 				return o, true, nil
 			}
+			return app.Order{}, false, ierr
 		}
-		return app.Order{}, false, err
+		if isDuplicate(ierr) {
+			continue // 订单号或核销码碰撞：换一组随机值重试
+		}
+		return app.Order{}, false, ierr
 	}
-	orderID, err := res.LastInsertId()
-	if err != nil {
-		return app.Order{}, false, err
+	if !inserted {
+		return app.Order{}, false, fmt.Errorf("%w: 订单号连续冲突，请重试", app.ErrConflict)
 	}
 
 	redeemRes, err := tx.ExecContext(ctx,
@@ -245,6 +267,13 @@ func (s *Store) ListOrders(ctx context.Context, q app.OrderQuery) (app.Page[app.
 // CancelOrder 取消订单（M7 / BR-12）：补 REFUND 反向流水、退余额、回补库存、
 // 生成退款积分批次，并把订单置为 CANCELLED。仅 PENDING 可取消。
 func (s *Store) CancelOrder(ctx context.Context, userID, orderID int64, reason string) (app.Order, error) {
+	// 有效期配置必须在开事务前读取：事务内再走 s.db 会另开连接，
+	// 与已持有的账户行锁互等（P2-18）。
+	expireDays, err := s.pointsExpireDays(ctx)
+	if err != nil {
+		return app.Order{}, err
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return app.Order{}, err
@@ -266,11 +295,26 @@ func (s *Store) CancelOrder(ctx context.Context, userID, orderID int64, reason s
 		return app.Order{}, app.ErrIllegalTransition
 	}
 
+	if err := refundAndCancel(ctx, tx, orderID, userID, points, skuID, orderNo, reason, expireDays); err != nil {
+		return app.Order{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return app.Order{}, err
+	}
+	return s.getOrder(ctx, orderID)
+}
+
+// refundAndCancel 在调用方事务内完成取消订单的全部账务与库存回补：
+// 锁账户 → REFUND 反向流水 → 批次原路回填（过期/非 ACTIVE 的跳过，差额新建批次）
+// → 退余额 → 回补库存 → 订单置 CANCELLED → 写 OrderCancelled 事件。
+// 调用方负责锁单、校验状态，并在需要时补审计。
+func refundAndCancel(ctx context.Context, tx *sql.Tx, orderID, userID, points, skuID int64,
+	orderNo, reason string, expireDays int64) error {
 	var accountID, balance int64
 	if err := tx.QueryRowContext(ctx,
 		`SELECT id, balance FROM point_account WHERE user_id = ? FOR UPDATE`, userID,
 	).Scan(&accountID, &balance); err != nil {
-		return app.Order{}, err
+		return err
 	}
 
 	now := time.Now()
@@ -281,34 +325,34 @@ func (s *Store) CancelOrder(ctx context.Context, userID, orderID int64, reason s
 		 VALUES (?, 'REFUND', ?, ?, 'redeem_order', ?, ?)`,
 		accountID, points, newBalance, orderID, now)
 	if err != nil {
-		return app.Order{}, err
+		return err
 	}
 	refundTxnID, err := res.LastInsertId()
 	if err != nil {
-		return app.Order{}, err
+		return err
 	}
 
-	// 退款优先原路回填被消耗的批次（expires_at 不变）；找不到消费明细才新建批次。
+	// 退款优先原路回填被消耗的批次（expires_at 不变）；批次已过期/已冲正时跳过，
+	// 差额按当前配置的有效期新建批次。
 	restored, err := restoreBatches(ctx, tx, orderID, refundTxnID, points)
 	if err != nil {
-		return app.Order{}, err
+		return err
 	}
 	if restored < points {
-		days := s.pointsExpireDays(ctx)
 		if err := insertBatch(ctx, tx, accountID, refundTxnID, points-restored,
-			now.AddDate(0, 0, int(days))); err != nil {
-			return app.Order{}, err
+			now.AddDate(0, 0, int(expireDays))); err != nil {
+			return err
 		}
 	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE point_account SET balance = ?, version = version + 1 WHERE id = ?`,
 		newBalance, accountID); err != nil {
-		return app.Order{}, err
+		return err
 	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE product_sku SET stock = stock + 1, sold_count = GREATEST(sold_count - 1, 0) WHERE id = ?`,
 		skuID); err != nil {
-		return app.Order{}, err
+		return err
 	}
 	cancelReason := strings.TrimSpace(reason)
 	if cancelReason == "" {
@@ -317,20 +361,14 @@ func (s *Store) CancelOrder(ctx context.Context, userID, orderID int64, reason s
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE redeem_order SET status = 'CANCELLED', cancelled_at = NOW(3), cancel_reason = ?
 		 WHERE id = ?`, cancelReason, orderID); err != nil {
-		return app.Order{}, err
+		return err
 	}
-	if err := insertOutbox(ctx, tx, eventbus.TopicOrderCancelled, "order", orderNo, map[string]any{
+	return insertOutbox(ctx, tx, eventbus.TopicOrderCancelled, "order", orderNo, map[string]any{
 		"orderNo": orderNo,
 		"userId":  userID,
 		"points":  points,
 		"reason":  cancelReason,
-	}); err != nil {
-		return app.Order{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return app.Order{}, err
-	}
-	return s.getOrder(ctx, orderID)
+	})
 }
 
 func (s *Store) getOrder(ctx context.Context, id int64) (app.Order, error) {
@@ -392,18 +430,25 @@ func insertOutbox(ctx context.Context, tx *sql.Tx, topic, aggregateType, aggrega
 	return err
 }
 
-func (s *Store) pointsExpireDays(ctx context.Context) int64 {
+// pointsExpireDays 读取新批次的默认有效期（天）。
+// 必须在事务外调用：事务内再走 s.db 会另开一条连接，与已持有的账户行锁互等（P2-18）；
+// 配置缺失或非法时返回明确错误，不静默回退 365。
+func (s *Store) pointsExpireDays(ctx context.Context) (int64, error) {
 	var raw string
-	if err := s.db.QueryRowContext(ctx,
+	err := s.db.QueryRowContext(ctx,
 		`SELECT config_value FROM sys_config WHERE config_key = 'points_expire_days'`,
-	).Scan(&raw); err != nil {
-		return 365
+	).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("系统参数 points_expire_days 缺失，无法计算批次有效期")
+	}
+	if err != nil {
+		return 0, err
 	}
 	n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 	if err != nil || n <= 0 {
-		return 365
+		return 0, fmt.Errorf("系统参数 points_expire_days 非法（%q），应为正整数", raw)
 	}
-	return n
+	return n, nil
 }
 
 func nullableString(s string) any {
@@ -413,21 +458,28 @@ func nullableString(s string) any {
 	return s
 }
 
-// newOrderNo 生成订单号：RO + yyyyMMddHHmmss + 4 位随机数（20 位，< varchar(32)）。
-func newOrderNo(now time.Time) string {
-	var buf [2]byte
-	_, _ = rand.Read(buf[:])
-	return fmt.Sprintf("RO%s%04d", now.Format("20060102150405"), binary.BigEndian.Uint16(buf[:])%10000)
+// newOrderNo 生成订单号：RO + yyyyMMddHHmmss + 8 字节随机（hex 16 位），共 32 位，
+// 恰好填满 redeem_order.order_no VARCHAR(32)。同一秒内也有 2^64 种取值，
+// 唯一键冲突时由 CreateOrder 换随机值重试。
+func newOrderNo(now time.Time) (string, error) {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("生成订单号失败: %w", err)
+	}
+	return fmt.Sprintf("RO%s%s", now.Format("20060102150405"), hex.EncodeToString(buf[:])), nil
 }
 
-// newRedeemCode 生成 10 位核销码（去掉易混淆的 0/O/1/I）。
-func newRedeemCode() string {
+// newRedeemCode 生成 10 位核销码（去掉易混淆的 0/O/1/I，字母表长度 32 可整除 256，
+// 取模不引入偏差）；rand 失败返回错误而不是零值。
+func newRedeemCode() (string, error) {
 	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 	var buf [10]byte
-	_, _ = rand.Read(buf[:])
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("生成核销码失败: %w", err)
+	}
 	out := make([]byte, len(buf))
 	for i, b := range buf {
 		out[i] = alphabet[int(b)%len(alphabet)]
 	}
-	return string(out)
+	return string(out), nil
 }

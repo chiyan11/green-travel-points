@@ -1,6 +1,7 @@
 package httpserver
 
 import (
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -164,10 +165,22 @@ func (h adminHandler) reconcile(w http.ResponseWriter, r *http.Request) {
 }
 
 // expirePoints 手动触发积分过期清算：POST /api/v1/admin/points/expire
-// 把 expires_at <= NOW() 的 ACTIVE 批次置为 EXPIRED、写 EXPIRE 流水并扣余额；
-// 演示时也用它把过期数据造出来的效果立刻落地。
+// 请求体 {"reason":"月末清算"}；reason 必填（BR-14 审计要求）。
+// 把 expires_at <= NOW() 的 ACTIVE 批次置为 EXPIRED、写 EXPIRE 流水并扣余额。
 func (h adminHandler) expirePoints(w http.ResponseWriter, r *http.Request) {
-	res, err := h.store.ExpirePoints(r.Context())
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if err := decodeJSONOptional(w, r, &body); err != nil {
+		failDecode(w, err)
+		return
+	}
+	body.Reason = strings.TrimSpace(body.Reason)
+	if body.Reason == "" {
+		Fail(w, http.StatusBadRequest, CodeInvalidArgument, "reason 必填（过期清算需要写入审计）")
+		return
+	}
+	res, err := h.store.ExpirePoints(r.Context(), UserID(r.Context()), body.Reason)
 	if err != nil {
 		failFromStore(w, h.logger, err)
 		return
@@ -187,13 +200,16 @@ func (h adminHandler) listConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 // updateConfig 批量修改系统参数：PUT /api/v1/admin/config
-// 请求体 {"items":[{"key":"daily_points_cap","value":"10"}]}，整批要么全成、要么全回滚；
-// 返回更新后的全量参数，调用方可直接刷新界面。
+// 请求体 {"reason":"答辩前调低每日上限","items":[{"key":"daily_points_cap","value":"10"}]}；
+// reason 必填（BR-14），整批要么全成、要么全回滚；返回更新后的全量参数。
 func (h adminHandler) updateConfig(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Items []app.ConfigUpdate `json:"items"`
-	}
+	var req app.ConfigUpdateInput
 	if !decodeJSON(w, r, &req) {
+		return
+	}
+	req.Reason = strings.TrimSpace(req.Reason)
+	if req.Reason == "" {
+		Fail(w, http.StatusBadRequest, CodeInvalidArgument, "reason 必填（参数变更需要写入审计）")
 		return
 	}
 	if len(req.Items) == 0 {
@@ -206,7 +222,7 @@ func (h adminHandler) updateConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	res, err := h.store.UpdateConfig(r.Context(), UserID(r.Context()), req.Items)
+	res, err := h.store.UpdateConfig(r.Context(), UserID(r.Context()), req.Reason, req.Items)
 	if err != nil {
 		failFromStore(w, h.logger, err)
 		return
@@ -215,10 +231,15 @@ func (h adminHandler) updateConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 // updateTravelMode 更新出行方式：PUT /api/v1/admin/travel-modes/{code}
-// 可改 name / efBase / efActual / enabled；nil 字段不动。
+// 可改 name / efBase / efActual / enabled；nil 字段不动；reason 必填（BR-14）。
 func (h adminHandler) updateTravelMode(w http.ResponseWriter, r *http.Request) {
 	var req app.TravelModeUpdate
 	if !decodeJSON(w, r, &req) {
+		return
+	}
+	req.Reason = strings.TrimSpace(req.Reason)
+	if req.Reason == "" {
+		Fail(w, http.StatusBadRequest, CodeInvalidArgument, "reason 必填（出行方式变更需要写入审计）")
 		return
 	}
 	if err := app.ValidateTravelModeUpdate(req); err != nil {
@@ -242,8 +263,10 @@ func (h adminHandler) adjustPoints(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Reason = strings.TrimSpace(req.Reason)
-	if req.UserID <= 0 || req.Amount == 0 || req.Reason == "" {
-		Fail(w, http.StatusBadRequest, CodeInvalidArgument, "userId / amount（非 0）/ reason 均为必填")
+	if err := app.ValidateAdjustPoints(req); err != nil {
+		Fail(w, http.StatusBadRequest, CodeInvalidArgument,
+			fmt.Sprintf("userId 必须为正、amount 非 0 且绝对值不超过 %d、reason 必填且不超过 255 字",
+				app.MaxAdjustAmount))
 		return
 	}
 	res, err := h.store.AdjustPoints(r.Context(), UserID(r.Context()), req)
@@ -254,13 +277,51 @@ func (h adminHandler) adjustPoints(w http.ResponseWriter, r *http.Request) {
 	OK(w, res)
 }
 
+// cancelOrder 运营取消 PAID / SHIPPED 订单：POST /api/v1/admin/orders/{id}/cancel
+// 请求体 {"reason":"用户申请退款"}；reason 必填（BR-14），按原路退积分、回补库存并写 ORDER_CANCEL 审计。
+func (h adminHandler) cancelOrder(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil || id <= 0 {
+		Fail(w, http.StatusBadRequest, CodeInvalidArgument, "订单 id 非法")
+		return
+	}
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if err := decodeJSONOptional(w, r, &body); err != nil {
+		failDecode(w, err)
+		return
+	}
+	body.Reason = strings.TrimSpace(body.Reason)
+	if body.Reason == "" {
+		Fail(w, http.StatusBadRequest, CodeInvalidArgument, "reason 必填（取消订单需要写入审计）")
+		return
+	}
+	order, err := h.store.AdminCancelOrder(r.Context(), UserID(r.Context()), id, body.Reason)
+	if err != nil {
+		failFromStore(w, h.logger, err)
+		return
+	}
+	OK(w, order)
+}
+
 // auditLogs 审计日志查询：GET /api/v1/admin/audit-logs?operatorId=&action=&targetType=&targetKey=&page=
+// operatorId 一旦提供必须是正整数：解析失败不能退化成 0（0 在仓储层等于“不过滤”，
+// 会把全量日志当成该操作人的记录返回）。
 func (h adminHandler) auditLogs(w http.ResponseWriter, r *http.Request) {
 	page, pageSize, ok := parsePaging(w, r)
 	if !ok {
 		return
 	}
-	operatorID, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("operatorId")), 10, 64)
+	var operatorID int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("operatorId")); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			Fail(w, http.StatusBadRequest, CodeInvalidArgument, "operatorId 必须是正整数")
+			return
+		}
+		operatorID = id
+	}
 	res, err := h.store.ListAuditLogs(r.Context(), app.AuditQuery{
 		OperatorID: operatorID,
 		Action:     strings.TrimSpace(r.URL.Query().Get("action")),

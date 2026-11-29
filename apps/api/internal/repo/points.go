@@ -233,8 +233,15 @@ func placeholders(n int) string {
 //   - 过期量即 batch.remaining：批次置 EXPIRED 并归零，写 EXPIRE 反向流水与 point_batch_txn；
 //   - 全程单事务，锁顺序 account → batch（与 CreateOrder 一致，避免交叉死锁）；
 //   - 正常数据下结束后 Σpoint_account.balance 与 Σpoint_batch.remaining(ACTIVE) 仍然相等。
-func (s *Store) ExpirePoints(ctx context.Context) (app.ExpireResult, error) {
+func (s *Store) ExpirePoints(ctx context.Context, operatorID int64, reason string) (app.ExpireResult, error) {
 	out := app.ExpireResult{}
+	if operatorID <= 0 {
+		return out, fmt.Errorf("%w: 缺少操作人", app.ErrInvalidInput)
+	}
+	reason = strings.TrimSpace(reason)
+	if err := app.ValidateAuditReason(reason); err != nil {
+		return out, fmt.Errorf("%w: reason 必填且不超过 255 字", app.ErrInvalidInput)
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -249,6 +256,7 @@ func (s *Store) ExpirePoints(ctx context.Context) (app.ExpireResult, error) {
 	}
 
 	now := time.Now()
+	var balanceBefore, balanceAfter int64
 	for _, accountID := range accountIDs {
 		var balance int64
 		err := tx.QueryRowContext(ctx,
@@ -259,6 +267,7 @@ func (s *Store) ExpirePoints(ctx context.Context) (app.ExpireResult, error) {
 		if err != nil {
 			return out, err
 		}
+		balanceBefore += balance
 
 		batches, err := lockExpiredBatches(ctx, tx, accountID)
 		if err != nil {
@@ -312,6 +321,24 @@ func (s *Store) ExpirePoints(ctx context.Context) (app.ExpireResult, error) {
 				return out, err
 			}
 			out.Accounts++
+		}
+		balanceAfter += balance
+	}
+
+	// 过期清算是资金动作，必须留审计（BR-14）：操作人、理由、涉及批次数与总积分。
+	// 没有批次被清算时不写审计，避免定时任务把日志刷满。
+	if out.Batches > 0 {
+		if _, err := writeAudit(ctx, tx, auditEntry{
+			operatorID:  operatorID,
+			action:      "POINTS_EXPIRE",
+			targetType:  "points_expire",
+			targetKey:   fmt.Sprintf("batches=%d;accounts=%d", out.Batches, out.Accounts),
+			amount:      out.Points,
+			beforeValue: strconv.FormatInt(balanceBefore, 10),
+			afterValue:  strconv.FormatInt(balanceAfter, 10),
+			reason:      reason,
+		}); err != nil {
+			return out, err
 		}
 	}
 

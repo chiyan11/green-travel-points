@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -359,6 +360,71 @@ func (s *Store) TransitionOrder(ctx context.Context, orderID int64, to, reason s
 	return s.getOrder(ctx, orderID)
 }
 
+// AdminCancelOrder 由运营取消 PAID / SHIPPED 订单（P2-21 方案 A）。
+//
+// 与用户取消共用 refundAndCancel 的账务与库存回补逻辑，区别是：
+//   - 不按 user_id 过滤，运营可处理任意用户的订单；
+//   - 只允许 PAID / SHIPPED（PENDING 由用户自行取消，COMPLETED 已履约不应退款）；
+//   - 必须写 ORDER_CANCEL 审计（BR-14：操作人/理由/前后状态）。
+func (s *Store) AdminCancelOrder(ctx context.Context, operatorID, orderID int64, reason string) (app.Order, error) {
+	if operatorID <= 0 {
+		return app.Order{}, fmt.Errorf("%w: 缺少操作人", app.ErrInvalidInput)
+	}
+	if orderID <= 0 {
+		return app.Order{}, fmt.Errorf("%w: 订单 ID 非法", app.ErrInvalidInput)
+	}
+	reason = strings.TrimSpace(reason)
+	if err := app.ValidateAuditReason(reason); err != nil {
+		return app.Order{}, fmt.Errorf("%w: reason 必填且不超过 255 字", app.ErrInvalidInput)
+	}
+	expireDays, err := s.pointsExpireDays(ctx)
+	if err != nil {
+		return app.Order{}, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return app.Order{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var userID, points, skuID int64
+	var status, orderNo string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT user_id, status, order_no, points_spent, sku_id FROM redeem_order
+		 WHERE id = ? FOR UPDATE`, orderID,
+	).Scan(&userID, &status, &orderNo, &points, &skuID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return app.Order{}, app.ErrNotFound
+		}
+		return app.Order{}, err
+	}
+	if status != "PAID" && status != "SHIPPED" {
+		return app.Order{}, app.ErrIllegalTransition
+	}
+
+	if err := refundAndCancel(ctx, tx, orderID, userID, points, skuID, orderNo, reason, expireDays); err != nil {
+		return app.Order{}, err
+	}
+	if _, err := writeAudit(ctx, tx, auditEntry{
+		operatorID:  operatorID,
+		action:      "ORDER_CANCEL",
+		targetType:  "redeem_order",
+		targetID:    orderID,
+		targetKey:   orderNo,
+		amount:      points,
+		beforeValue: status,
+		afterValue:  "CANCELLED",
+		reason:      reason,
+	}); err != nil {
+		return app.Order{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return app.Order{}, err
+	}
+	return s.getOrder(ctx, orderID)
+}
+
 // ReconcilePoints 全量积分对账（BR-07）：返回不一致账户，作为报告"测试证据"。
 func (s *Store) ReconcilePoints(ctx context.Context) (app.ReconcileResult, error) {
 	out := app.ReconcileResult{Mismatches: make([]app.ReconcileItem, 0)}
@@ -368,7 +434,7 @@ func (s *Store) ReconcilePoints(ctx context.Context) (app.ReconcileResult, error
 	// 三类不一致一次查全：账户流水、批次剩余、批次发放与批次流水的守恒。
 	// 批次流水 point_batch_txn 只记扣减/退回，配合 granted_amount 得到批次账本余额。
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT a.id, a.user_id, a.balance,
+		`SELECT a.id, a.user_id, a.balance, a.frozen,
 		        COALESCE(SUM(t.amount), 0) AS ledger_sum,
 		        COALESCE((SELECT SUM(b.remaining) FROM point_batch b
 		                   WHERE b.account_id = a.id AND b.status = 'ACTIVE'), 0) AS batch_remaining,
@@ -377,19 +443,27 @@ func (s *Store) ReconcilePoints(ctx context.Context) (app.ReconcileResult, error
 		                       JOIN point_batch b2 ON b2.id = bt.batch_id
 		                      WHERE b2.account_id = a.id), 0) AS batch_ledger_sum
 		 FROM point_account a LEFT JOIN point_txn t ON t.account_id = a.id
-		 GROUP BY a.id, a.user_id, a.balance`)
+		 GROUP BY a.id, a.user_id, a.balance, a.frozen`)
 	if err != nil {
 		return app.ReconcileResult{}, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var it app.ReconcileItem
-		if err := rows.Scan(&it.AccountID, &it.UserID, &it.Balance, &it.LedgerSum, &it.BatchRemaining, &it.BatchLedgerSum); err != nil {
+		if err := rows.Scan(&it.AccountID, &it.UserID, &it.Balance, &it.Frozen,
+			&it.LedgerSum, &it.BatchRemaining, &it.BatchLedgerSum); err != nil {
 			return app.ReconcileResult{}, err
 		}
-		reasons := make([]string, 0, 3)
+		reasons := make([]string, 0, 5)
 		if it.Balance != it.LedgerSum {
 			reasons = append(reasons, "BALANCE_LEDGER_MISMATCH")
+		}
+		// 冻结积分必须落在 [0, balance]：负数说明账被写坏，超过余额说明冻结凭空多出。
+		if it.Frozen < 0 {
+			reasons = append(reasons, "FROZEN_NEGATIVE")
+		}
+		if it.Frozen > it.Balance {
+			reasons = append(reasons, "FROZEN_EXCEEDS_BALANCE")
 		}
 		if it.Balance != it.BatchRemaining {
 			reasons = append(reasons, "BATCH_BALANCE_MISMATCH")
@@ -418,14 +492,22 @@ func (s *Store) ReconcilePoints(ctx context.Context) (app.ReconcileResult, error
 //   - 调减：按 FIFO 消耗批次；批次不足返回 app.ErrInsufficientPoints 并回滚，差额由对账接口暴露。
 func (s *Store) AdjustPoints(ctx context.Context, operatorID int64, in app.AdjustPointsInput) (app.AdjustResult, error) {
 	reason := strings.TrimSpace(in.Reason)
-	if in.UserID <= 0 || in.Amount == 0 || reason == "" {
-		return app.AdjustResult{}, fmt.Errorf("%w: userId / amount（非 0）/ reason 均为必填", app.ErrInvalidInput)
+	if err := app.ValidateAdjustPoints(in); err != nil {
+		return app.AdjustResult{}, fmt.Errorf("%w: userId / amount（非 0 且绝对值 ≤ %d）/ reason（≤255 字）均为必填",
+			app.ErrInvalidInput, app.MaxAdjustAmount)
 	}
 	if operatorID <= 0 {
 		return app.AdjustResult{}, fmt.Errorf("%w: 缺少操作人", app.ErrInvalidInput)
 	}
-	if len([]rune(reason)) > 255 {
-		return app.AdjustResult{}, fmt.Errorf("%w: reason 超过 255 字", app.ErrInvalidInput)
+
+	// 有效期配置在事务外读取（P2-18），只有调增分支用得到。
+	var expireDays int64
+	if in.Amount > 0 {
+		days, err := s.pointsExpireDays(ctx)
+		if err != nil {
+			return app.AdjustResult{}, err
+		}
+		expireDays = days
 	}
 
 	// 账户不存在时先建空账户（事务外，避免并发下共享锁升级成死锁，同 CreateOrder）。
@@ -451,6 +533,11 @@ func (s *Store) AdjustPoints(ctx context.Context, operatorID int64, in app.Adjus
 		return app.AdjustResult{}, err
 	}
 
+	// int64 溢出防护：调增时先确认 balance + amount 不越界（P2-14）。
+	if in.Amount > 0 && balance > math.MaxInt64-in.Amount {
+		return app.AdjustResult{}, fmt.Errorf("%w: 余额 %d 加 %d 会溢出",
+			app.ErrInvalidInput, balance, in.Amount)
+	}
 	after := balance + in.Amount
 	if after < 0 {
 		return app.AdjustResult{}, fmt.Errorf("%w: 余额 %d 不足以扣减 %d",
@@ -486,12 +573,12 @@ func (s *Store) AdjustPoints(ctx context.Context, operatorID int64, in app.Adjus
 	}
 
 	if in.Amount > 0 {
-		days := s.pointsExpireDays(ctx)
 		if err := GrantPointsWithBatch(ctx, tx, accountID, txnID, in.Amount,
-			time.Now().AddDate(0, 0, int(days))); err != nil {
+			time.Now().AddDate(0, 0, int(expireDays))); err != nil {
 			return app.AdjustResult{}, err
 		}
 	} else if err := consumeBatches(ctx, tx, accountID, -in.Amount, txnID); err != nil {
+		// 批次不足（含批次已被过期清算）时整笔回滚：不允许"余额扣了、批次没扣"。
 		return app.AdjustResult{}, err
 	}
 
@@ -530,9 +617,16 @@ func (s *Store) ListConfig(ctx context.Context) ([]app.ConfigItem, error) {
 // 整批在一个事务里完成，任一项非法则全部回滚，避免"改一半"。
 // 每个真正发生变化的参数都写一条 audit_log（BR-14：操作人/前后值/理由）。
 // 返回更新后的全量参数，便于调用方直接刷新界面。
-func (s *Store) UpdateConfig(ctx context.Context, operatorID int64, updates []app.ConfigUpdate) ([]app.ConfigItem, error) {
+func (s *Store) UpdateConfig(ctx context.Context, operatorID int64, reason string, updates []app.ConfigUpdate) ([]app.ConfigItem, error) {
 	if len(updates) == 0 {
 		return nil, fmt.Errorf("%w: 至少需要一项参数", app.ErrInvalidInput)
+	}
+	if operatorID <= 0 {
+		return nil, fmt.Errorf("%w: 缺少操作人", app.ErrInvalidInput)
+	}
+	reason = strings.TrimSpace(reason)
+	if err := app.ValidateAuditReason(reason); err != nil {
+		return nil, fmt.Errorf("%w: reason 必填且不超过 255 字", app.ErrInvalidInput)
 	}
 	seen := make(map[string]bool, len(updates))
 	normalized := make([]app.ConfigUpdate, 0, len(updates))
@@ -586,7 +680,7 @@ func (s *Store) UpdateConfig(ctx context.Context, operatorID int64, updates []ap
 			targetKey:   up.Key,
 			beforeValue: beforeValue,
 			afterValue:  up.Value,
-			reason:      "参数配置变更",
+			reason:      reason,
 		}); err != nil {
 			return nil, err
 		}
@@ -640,6 +734,12 @@ func (s *Store) UpdateTravelMode(ctx context.Context, operatorID int64, code str
 	code = strings.ToLower(strings.TrimSpace(code))
 	if code == "" {
 		return app.TravelMode{}, fmt.Errorf("%w: 出行方式代码不能为空", app.ErrInvalidInput)
+	}
+	if operatorID <= 0 {
+		return app.TravelMode{}, fmt.Errorf("%w: 缺少操作人", app.ErrInvalidInput)
+	}
+	if err := app.ValidateAuditReason(in.Reason); err != nil {
+		return app.TravelMode{}, fmt.Errorf("%w: reason 必填且不超过 255 字", app.ErrInvalidInput)
 	}
 	if err := app.ValidateTravelModeUpdate(in); err != nil {
 		return app.TravelMode{}, err
@@ -695,7 +795,7 @@ func (s *Store) UpdateTravelMode(ctx context.Context, operatorID int64, code str
 			targetKey:   cur.Code,
 			beforeValue: before,
 			afterValue:  after,
-			reason:      "出行方式参数变更",
+			reason:      strings.TrimSpace(in.Reason),
 		}); err != nil {
 			return app.TravelMode{}, err
 		}

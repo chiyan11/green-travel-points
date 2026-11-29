@@ -141,6 +141,7 @@ func restoreBatches(ctx context.Context, tx *sql.Tx, orderID, refundTxnID, amoun
 	sort.Slice(items, func(i, j int) bool { return items[i].batchID < items[j].batchID })
 
 	restored := int64(0)
+	now := time.Now()
 	for _, it := range items {
 		qty := it.qty
 		if restored+qty > amount {
@@ -148,6 +149,31 @@ func restoreBatches(ctx context.Context, tx *sql.Tx, orderID, refundTxnID, amoun
 		}
 		if qty <= 0 {
 			break
+		}
+		// 回填前锁住批次并复核状态：已过期或已被清算（EXPIRED）、已冲正（REVOKED）
+		// 的批次不能因为一次取消就"复活"，否则会凭空造出可用积分。
+		var status string
+		var expiresAt time.Time
+		var granted, remaining int64
+		err := tx.QueryRowContext(ctx,
+			`SELECT status, expires_at, granted_amount, remaining FROM point_batch
+			 WHERE id = ? FOR UPDATE`, it.batchID,
+		).Scan(&status, &expiresAt, &granted, &remaining)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return restored, err
+		}
+		if status != "ACTIVE" || !expiresAt.After(now) {
+			continue // 差额由调用方新建批次补足（有效期重新计算）
+		}
+		// 批次余量不能超过发放量：历史脏数据或重复回填时按上限夹取。
+		if room := granted - remaining; room < qty {
+			qty = room
+		}
+		if qty <= 0 {
+			continue
 		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE point_batch SET remaining = remaining + ?, status = 'ACTIVE' WHERE id = ?`,
