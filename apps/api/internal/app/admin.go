@@ -124,7 +124,7 @@ type AdjustResult struct {
 type AuditLog struct {
 	ID          int64     `json:"id"`
 	OperatorID  int64     `json:"operatorId"`
-	Action      string    `json:"action"` // ADJUST / CONFIG_UPDATE / TRAVEL_MODE_UPDATE
+	Action      string    `json:"action"` // ADJUST / CONFIG_UPDATE / TRAVEL_MODE_UPDATE / POINTS_EXPIRE / ORDER_CANCEL
 	TargetType  string    `json:"targetType"`
 	TargetID    int64     `json:"targetId"`
 	TargetKey   string    `json:"targetKey"`

@@ -99,6 +99,8 @@ func consumeBatches(ctx context.Context, tx *sql.Tx, accountID, need, txnID int6
 
 // restoreBatches 把一笔兑换（REDEEM）消耗过的批次原路回填（expires_at 不变），
 // 返回实际回填的积分数量；找不到消费明细时返回 0，由调用方决定是否新建批次。
+// 只有仍为 ACTIVE 且未到期的批次能回填：已清算（EXPIRED）、已冲正（REVOKED）以及
+// 已扣空（CONSUMED，remaining=0）的批次都跳过，差额由调用方新建批次并重算有效期。
 func restoreBatches(ctx context.Context, tx *sql.Tx, orderID, refundTxnID, amount int64) (int64, error) {
 	if amount <= 0 {
 		return 0, nil
