@@ -16,17 +16,12 @@ start
 |接口层|
 :校验必填项与字段格式;
 if (格式合法?) then (否)
-  :返回 400 E_INVALID_PARAM;
+  :返回 400 INVALID_ARGUMENT;
   stop
 endif
 :校验距离 ∈ [0.1, 100] km（BR-05）;
 if (距离在区间内?) then (否)
-  :返回 400 E_DISTANCE_OUT_OF_RANGE;
-  stop
-endif
-:账户状态检查;
-if (账户已冻结?) then (是)
-  :返回 403 E_ACCOUNT_FROZEN;
+  :返回 400 INVALID_ARGUMENT;
   stop
 endif
 

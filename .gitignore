@@ -57,3 +57,5 @@ docs/uml/.tools/
 # ---- Playwright（E2E 运行产物，截图证据在 docs/p5-evidence/ 需入库） ----
 apps/web/playwright-report/
 apps/web/test-results/
+# ---- 代码审查问题分工（按当前 HEAD 生成的本地产物，每轮目录名不同，勿入库） ----
+/docs/代码审查问题分工-HEAD*/

@@ -20,8 +20,8 @@ H -> DB : SELECT ef_base, ef_actual\nFROM travel_mode WHERE code = ?
 DB --> H : factors
 H -> D : CheckRule(distance, rule)
 alt 距离越界 / 方式停用
-  H --> API : 400 E_DISTANCE_OUT_OF_RANGE
-  API --> FE : {code: E_DISTANCE_OUT_OF_RANGE}
+  H --> API : 400 INVALID_ARGUMENT
+  API --> FE : {code: INVALID_ARGUMENT}
   FE --> U : 提示允许区间 [0.1, 100] km
 else 采集数据合法
   H -> H : tripHash = hashTrip(userID, mode, distance, startedAt)

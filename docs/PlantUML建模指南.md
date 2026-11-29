@@ -208,7 +208,7 @@ start
 if (合法?) then (是)
   :计算 trip_hash;
 else (否)
-  :返回 400 E_DISTANCE_OUT_OF_RANGE;
+  :返回 400 INVALID_ARGUMENT;
   stop
 endif
 while (当日积分未达上限?) is (是)
@@ -236,7 +236,7 @@ activate DB
 DB --> SVC : ef_base, ef_actual
 deactivate DB
 alt 距离非法
-  API --> U : 400 E_DISTANCE_OUT_OF_RANGE
+  API --> U : 400 INVALID_ARGUMENT
 else 合法
   SVC -> DB : 事务写入 trip/carbon/txn
   API --> U : 200 {points: 12}

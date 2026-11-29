@@ -27,7 +27,7 @@ else 管理员
   API --> FE : 响应壳
 end
 
-A -> FE : 确认收款 / 发货 / 完成
+A -> FE : 确认接单 / 发货 / 完成
 FE -> API : POST /api/v1/admin/orders/{id}/confirm\n{reason}
 API -> H : transition("PAID")
 H -> H : 解析 id；reason 可选

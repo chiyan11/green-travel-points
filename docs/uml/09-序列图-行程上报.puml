@@ -47,7 +47,7 @@ else 首次上报
   alt 距离越界 / 规则非法（BR-05）
     H -> DB : ROLLBACK
     H --> API : ErrDistanceOutOfRange
-    API --> FE : 400 E_DISTANCE_OUT_OF_RANGE
+    API --> FE : 400 INVALID_ARGUMENT
     FE --> U : 提示允许区间 [0.1, 100] km
   else 校验通过
     H -> DB : INSERT IGNORE trip_record\n(user_id, mode_code, distance_km,\n started_at, ended_at, trip_hash)
