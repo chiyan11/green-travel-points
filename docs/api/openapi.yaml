@@ -261,8 +261,11 @@ paths:
       tags: [trips]
       summary: 我的行程列表
       description: |
-        按 `traveledAt` 倒序返回当前用户全部行程，当前不分页（`page` 恒为 1、`pageSize` 等于条数）。
+        按 `traveledAt` 倒序返回当前用户行程，分页（`page` 默认 1、`pageSize` 默认 20，上限 100）。
         `rawPoints` 是规则原始积分，`grantedPoints` 是实际入账积分，`cappedByDaily` 表示被单日上限截断。
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
       responses:
         '200':
           description: 行程分页

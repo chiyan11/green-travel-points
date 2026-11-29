@@ -29,15 +29,15 @@ endif
 
 |领域层|
 if (商品已下架?) then (是)
-  :回滚事务;\n返回 409 E_PRODUCT_OFFLINE;
+  :回滚事务;\n返回 409 CONFLICT;
   stop
 endif
 if (库存 > 0?) then (否)
-  :回滚事务;\n返回 409 E_OUT_OF_STOCK;
+  :回滚事务;\n返回 409 OUT_OF_STOCK;
   stop
 endif
 if (balance − frozen ≥ 所需积分？) then (否)
-  :回滚事务;\n返回 409 E_INSUFFICIENT_POINTS;
+  :回滚事务;\n返回 409 INSUFFICIENT_POINTS;
   stop
 endif
 
