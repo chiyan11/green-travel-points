@@ -238,14 +238,30 @@ func placeholders(n int) string {
 //   - 全程单事务，锁顺序 account → batch（与 CreateOrder 一致，避免交叉死锁）；
 //   - 正常数据下结束后 Σpoint_account.balance 与 Σpoint_batch.remaining(ACTIVE) 仍然相等。
 func (s *Store) ExpirePoints(ctx context.Context, operatorID int64, reason string) (app.ExpireResult, error) {
-	out := app.ExpireResult{}
 	if operatorID <= 0 {
-		return out, fmt.Errorf("%w: 缺少操作人", app.ErrInvalidInput)
+		return app.ExpireResult{}, fmt.Errorf("%w: 缺少操作人", app.ErrInvalidInput)
 	}
 	reason = strings.TrimSpace(reason)
 	if err := app.ValidateAuditReason(reason); err != nil {
-		return out, fmt.Errorf("%w: reason 必填且不超过 255 字", app.ErrInvalidInput)
+		return app.ExpireResult{}, fmt.Errorf("%w: reason 必填且不超过 255 字", app.ErrInvalidInput)
 	}
+	return s.expirePoints(ctx, operatorID, reason)
+}
+
+// systemExpireOperator 是后台定时清算在审计里使用的操作人（0 表示系统）。
+const systemExpireOperator int64 = 0
+
+// systemExpireReason 是后台定时清算写入审计的固定理由。
+const systemExpireReason = "系统定时清算过期积分"
+
+// ExpirePointsSystem 供后台定时任务调用：操作人记为 0（系统），理由固定，
+// 其余逻辑与手动清算完全一致（同一事务、同一套审计）。
+func (s *Store) ExpirePointsSystem(ctx context.Context) (app.ExpireResult, error) {
+	return s.expirePoints(ctx, systemExpireOperator, systemExpireReason)
+}
+
+func (s *Store) expirePoints(ctx context.Context, operatorID int64, reason string) (app.ExpireResult, error) {
+	out := app.ExpireResult{}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

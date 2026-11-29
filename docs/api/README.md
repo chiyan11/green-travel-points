@@ -89,7 +89,7 @@ npm run gen:api     # 读 ../../docs/api/openapi.yaml，生成 src/types/api.ts�
 批次一致性（BR-11）：
 - 扣减严格按 `expires_at, id` 升序（真 FIFO），每笔消耗写入 `point_batch_txn`（`amount` 为负）；
 - 批次不足时返回 `409 INSUFFICIENT_POINTS`，订单事务整体回滚，不允许只扣余额；
-- 已知缺口：`consumeBatches` 仍未加 `expires_at > NOW()` 过滤，过期批次可能被优先扣减，见 §6.2 与 DEV-03；
+- `consumeBatches` 已按 `expires_at > NOW(3)` 过滤（PR #65），过期批次不会再被优先扣减；
 - 取消订单时按 `point_batch_txn` 原路回填到**原批次**（`expires_at` 不变，`amount` 为正）；
   找不到消费明细（历史数据）才按 `points_expire_days` 新建批次；
 - 恒等式：`Σ(point_account.balance) − Σ(point_batch.remaining WHERE status='ACTIVE') = 0`；
@@ -336,7 +336,9 @@ UPDATE user SET password_hash =
 
 ### 6.2 积分过期清算（P3-3）
 
-`POST /api/v1/admin/points/expire` 手动触发（没有常驻定时任务，演示与运维都用它），返回：
+`POST /api/v1/admin/points/expire` 手动触发（演示与运维用它，需管理员 Bearer + `reason`），返回：
+
+> 需要定时执行时设环境变量 `POINTS_EXPIRE_INTERVAL=30m`（Go duration，最短 `1m`，`0` = 关闭，默认关闭）。常驻任务与手动接口走同一段逻辑：审计 `operator_id=0`（系统）、`reason` 固定为「系统定时清算过期积分」，单次失败只记 warn 日志并在下一个周期重试。整轮清算是一个事务：某个账户账实不符（到期积分大于余额）会让该轮整体回滚并在下个周期重试，先按 `/admin/points/reconcile` 修数据再等自动清算。
 
 ```json
 {"batches": 1, "points": 1200, "accounts": 1}

@@ -95,6 +95,12 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// 后台过期清算默认关闭（POINTS_EXPIRE_INTERVAL=0）；开启后与手动接口走同一套事务与审计。
+	if cfg.PointsExpireInterval > 0 {
+		logger.Info("已启用定时过期清算", "interval", cfg.PointsExpireInterval)
+		go runPointsExpirer(ctx, store, logger, cfg.PointsExpireInterval)
+	}
+
 	errCh := make(chan error, 1)
 	go func() {
 		logger.Info("HTTP 服务启动", "addr", cfg.HTTPAddr, "env", cfg.Env)
