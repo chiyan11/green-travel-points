@@ -233,6 +233,8 @@ func TestCreateOrderSuccess(t *testing.T) {
 	if got := mustQueryInt(t, store.db, `SELECT stock FROM product_sku WHERE id = ?`, testSKUID); got != 9 {
 		t.Fatalf("库存 = %d，期望 9", got)
 	}
+	if got := mustQueryInt(t, store.db, `SELECT COUNT(*) FROM event_outbox WHERE topic = 'OrderPlaced'`); got != 1 {
+		t.Fatalf("OrderPlaced 事件数 = %d，期望 1", got)
 	if got := mustQueryInt(t, store.db, `SELECT COUNT(*) FROM event_outbox WHERE topic = 'OrderCreated'`); got != 1 {
 		t.Fatalf("OrderCreated 事件数 = %d，期望 1", got)
 	}

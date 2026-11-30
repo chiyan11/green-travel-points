@@ -67,6 +67,7 @@ else 首次请求
       剩余缺口是未过滤 expires_at，
       过期批次仍可能被扣（见 §4 DEV-03）。
     end note
+    R -> DB : INSERT event_outbox\n(topic='OrderPlaced', aggregate_type='order',\n aggregate_id=orderNo)
     R -> DB : INSERT event_outbox\n(topic='OrderCreated', aggregate_type='order',\n aggregate_id=orderNo)
     R -> DB : COMMIT
     R --> H : order, replayed=false
