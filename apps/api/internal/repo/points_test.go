@@ -15,6 +15,15 @@ func TestSummaryTravelOnlyWithUTCSession(t *testing.T) {
 	now := time.Now()
 	today := startOfDay(now)
 	month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	// 「本月但不是今天」的样本时刻：默认取本月 2 日 00:00，若今天正好是 2 日则取 3 日。
+	// 不能直接取 today+1：月末那天会落到下个月，本月口径会少算（2026-11-30 CI 即因此失败）。
+	monthOnly := month.AddDate(0, 0, 1)
+	if monthOnly.Day() == now.Day() {
+		monthOnly = month.AddDate(0, 0, 2)
+	}
+	if monthOnly.Month() != now.Month() || startOfDay(monthOnly).Equal(today) {
+		t.Fatalf("monthOnly=%v 不在本月或落在今天，用例构造有误", monthOnly)
+	}
 	mustExec(t, store.db, "UPDATE point_txn SET occurred_at = ? WHERE account_id = ?", month.AddDate(0, -1, 0), testAccountID)
 	mustExec(t, store.db, `INSERT INTO point_txn
 		(account_id, txn_type, amount, balance_after, biz_ref_type, biz_ref_id, occurred_at)
@@ -22,7 +31,7 @@ func TestSummaryTravelOnlyWithUTCSession(t *testing.T) {
 		       (?, 'ADJUST', 100, 1110, 'audit_log', 9102, ?),
 		       (?, 'TRAVEL', 20, 1130, 'trip_record', 9103, ?),
 		       (?, 'TRAVEL', 30, 1160, 'trip_record', 9104, ?)`,
-		testAccountID, now, testAccountID, now, testAccountID, today.AddDate(0, 0, 1),
+		testAccountID, now, testAccountID, now, testAccountID, monthOnly,
 		testAccountID, month.Add(-time.Millisecond))
 
 	summary, err := store.Summary(context.Background(), testUserID)

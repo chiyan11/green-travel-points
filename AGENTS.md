@@ -121,7 +121,7 @@ green-travel-points/
 │       ├── scripts/fix-generated.mjs  生成后处理：去掉 @ts-nocheck、加来源说明
 │       └── vite.config.ts        端口 5173 + /api 代理（VITE_API_TARGET 可改目标）
 ├── db/
-│   ├── migrations/               11 组 up/down 迁移（见 §6）
+│   ├── migrations/               12 组 up/down 迁移（见 §6）
 │   └── seed/dev_demo.sql         演示数据：用户 1001、管理员 1002、3 个商品
 │       └── docker-init.sh        compose initdb 包装（99_seed.sh，SEED_ON_INIT=0 关闭）
 ├── deploy/                       docker-compose.yml、Dockerfile.api、Dockerfile.web、nginx.conf
@@ -195,7 +195,7 @@ domain ◄──────────────────────┘�
 | 商品 | `GET /api/v1/products`、`GET /api/v1/products/{id}` | 公开 |
 | 积分 | `GET /api/v1/points/summary`、`GET /api/v1/points/transactions`、`GET /api/v1/points/daily-carbon` | 需身份 |
 | 兑换 | `POST /api/v1/orders`、`GET /api/v1/orders`、`POST /api/v1/orders/{id}/cancel` | 需身份 |
-| 运营 | `GET\|POST /api/v1/admin/products`、`PATCH /api/v1/admin/products/{id}`、`PUT /api/v1/admin/skus/{id}/stock`、`GET /api/v1/admin/orders`、`POST /api/v1/admin/orders/{id}/(confirm\|ship\|complete)`、`POST /api/v1/admin/points/adjust`、`GET /api/v1/admin/points/reconcile`、`GET /api/v1/admin/audit-logs`、`POST /api/v1/admin/points/expire`、`GET\|PUT /api/v1/admin/config`、`PUT /api/v1/admin/travel-modes/{code}` | 需 ADMIN |
+| 运营 | `GET\|POST /api/v1/admin/products`、`PATCH /api/v1/admin/products/{id}`、`PUT /api/v1/admin/skus/{id}/stock`、`GET /api/v1/admin/orders`、`POST /api/v1/admin/orders/{id}/(confirm\|ship\|complete)`、`POST /api/v1/admin/orders/{id}/cancel`（带 `reason`，退积分、回补库存并写 `ORDER_CANCEL` 审计）、`POST /api/v1/admin/points/adjust`、`GET /api/v1/admin/points/reconcile`、`GET /api/v1/admin/audit-logs`、`POST /api/v1/admin/points/expire`、`GET\|PUT /api/v1/admin/config`、`PUT /api/v1/admin/travel-modes/{code}` | 需 ADMIN |
 
 身份：使用 `Authorization: Bearer <token>`（登录签发，2 小时过期）；仅 `APP_ENV=dev` 且显式设置 `AUTH_ALLOW_DEV_HEADER=true` 时接受 `X-User-Id: <正整数>`，其他环境开启直接拒绝启动。运营组再叠加 `RequireAdmin`，越权 403。登录 / 注册按客户端 IP 限流 5 次/分钟，超限 429 `RATE_LIMITED` + `Retry-After`。
 
@@ -223,7 +223,7 @@ domain ◄──────────────────────┘�
 
 ## 6. 数据层
 
-### 表清单（11 组迁移，15 张表）
+### 表清单（12 组迁移，15 张表）
 
 | 迁移 | 表 | 作用 |
 | --- | --- | --- |
@@ -238,6 +238,7 @@ domain ◄──────────────────────┘�
 | `000009` | 无新表 | `event_outbox` 增加租约令牌与到期时间 |
 | `000010` | 无新表 | `carbon_record.raw_points` 独立保存原始积分，并从 JSON 快照回填 |
 | `000011` | 无新表 | `redeem_order` 幂等键唯一索引由 `(idempotency_key)` 改为 `(user_id, idempotency_key)`，不同用户可用同一键 |
+| `000012` | 无新表 | `audit_log.action` 枚举扩值：新增 `POINTS_EXPIRE`（常驻/手动过期清算）与 `ORDER_CANCEL`（运营取消订单） |
 
 ### 不变量（写 SQL 时不能破）
 
@@ -303,10 +304,10 @@ pages/*.tsx  ──►  services/*.ts  ──►  lib/http.ts  ──►  fetch
 | 层级 | 位置 | 规模 | 特点 |
 | --- | --- | --- | --- |
 | 领域单测 | `apps/api/internal/domain/*_test.go` | 12 个函数 / 45 例 | 表驱动，覆盖边界与非法输入 |
-| HTTP 单测 | `apps/api/internal/httpserver/*_test.go` | 75 个测试函数 / 94 例（含子测试） | 注入假存储，**不连 MySQL**；断言响应壳、错误码、限流与时长窗口 |
+| HTTP 单测 | `apps/api/internal/httpserver/*_test.go` | 92 个测试函数 / 143 例（含子测试） | 注入假存储，**不连 MySQL**；断言响应壳、错误码、限流与时长窗口 |
 | 参数校验单测 | `apps/api/internal/app/admin_test.go`、`validation_test.go` | 5 个函数 / 72 例（含子测试） | `sys_config` 数值规则、`travel_mode` 更新校验、注册与商品字段校验，纯函数表驱动 |
-| repo 集成测试 | `apps/api/internal/repo/orders_test.go`、`audit_test.go`、`batches_test.go`、`points_test.go`、`trips_test.go`、`outbox_test.go`、`outbox_integration_test.go`、`p1_regression_test.go` | 8 文件、30 个测试函数（DB 集成 25 + 纯函数 5） | 真连 MySQL；`REPO_TEST_DSN` 未设置时数据库用例 SKIP（CI 必设）；DSN 数据库名必须以 `_test` 结尾；`p1_regression_test.go` 覆盖 P1 修复（跨用户同幂等键、同值更新、过期清算拒绝、对账批次偏差） |
-| 启动日志单测 | `apps/api/cmd/server/dbendpoint_test.go`、`main_test.go` | 2 个函数 / 15 例 | 表驱动：默认 DSN、局域网 / ZeroTier、localhost、IPv6 回环、unix socket、省略地址、非法 DSN；另测 `WriteTimeout` 跟随请求超时 |
+| repo 集成测试 | `apps/api/internal/repo/orders_test.go`、`audit_test.go`、`batches_test.go`、`points_test.go`、`trips_test.go`、`outbox_test.go`、`outbox_integration_test.go`、`p1_regression_test.go`、`p3_review_test.go` | 9 文件、46 个测试函数（DB 集成 39 + 纯函数 7） | 真连 MySQL；`REPO_TEST_DSN` 未设置时数据库用例 SKIP（CI 必设）；DSN 数据库名必须以 `_test` 结尾；`p1_regression_test.go` 覆盖 P1 修复（跨用户同幂等键、同值更新、过期清算拒绝、对账批次偏差） |
+| 启动日志单测 | `apps/api/cmd/server/dbendpoint_test.go`、`main_test.go` | 5 个函数 / 22 例 | 表驱动：默认 DSN、局域网 / ZeroTier、localhost、IPv6 回环、unix socket、省略地址、非法 DSN；另测 `WriteTimeout` 跟随请求超时、`POINTS_EXPIRE_INTERVAL` 解析与常驻清算调度阈值 |
 | 前端单测 | `apps/web/src/lib/*.test.ts`、`apps/web/src/services/*.test.ts` | 5 文件 35 例 | `http.test.ts` 用 `vi.stubGlobal('fetch')` 测解包、错误映射、65s 超时与 401 回跳地址；`idempotency.test.ts` 测 `randomUUID` 缺失时的 `getRandomValues` 回退；`session.test.ts` 测存储不可用；`enums.test.ts` 测未知枚举兜底与 `dailyCap:0` |
 | 前端页面测试 | `apps/web/src/pages/*.test.tsx`、`apps/web/src/pages/admin/*.test.tsx` | 11 文件 47 例 | jsdom + Testing Library + MSW 3 拦截 `fetch`；`src/test/render.tsx` 提供 QueryClient/路由壳，`src/test/http.ts` 造 `{code,message,data}` 壳（测试里也重放后端协议，不是随手 mock） |
 | E2E 主链路 | `apps/web/e2e/*.spec.ts`、`apps/web/e2e/*.e2e.ts` | 2 文件 3 例 | Playwright + Chromium，跑**真实前后端与共享库**，不 mock；消费者主链路每步落截图到 `docs/screenshots/`；运营后台用例依赖本机开发库种子账号 |
@@ -379,7 +380,7 @@ pwsh -File .\scripts\verify.ps1
 
 每步先重置 `$LASTEXITCODE` 再判断，并用 `Get-Command` 检查 go/gofmt/npm/npx/pwsh；缺命令就是明确失败，不会因为上一步的 0 而假绿。
 
-CI（`.github/workflows/ci.yml`）两个 job 与本地一致，差异：CI 的 api job 起 `mysql:8.4` service，先按文件名顺序跑完 11 组迁移再 `go test -race -coverprofile`（`REPO_TEST_DSN` 指向 `green_travel_points_test`），随后校验 repo 集成用例清单——出现 `--- SKIP` 或 `--- PASS` 少于 10 个即红；web job 用 `npm ci`。
+CI（`.github/workflows/ci.yml`）两个 job 与本地一致，差异：CI 的 api job 起 `mysql:8.4` service，先按文件名顺序跑完 12 组迁移再 `go test -race -coverprofile`（`REPO_TEST_DSN` 指向 `green_travel_points_test`），随后校验 repo 集成用例清单——出现 `--- SKIP` 或 `--- PASS` 少于 10 个即红；web job 用 `npm ci`。
 
 本地 `verify.ps1` 的 `api: go test` 没有 DSN，repo 集成用例会 SKIP，这是正常的：集成由 CI 负责。改了 repo 层想本地验证时，自己起库并设 `REPO_TEST_DSN` 单跑该包。
 
@@ -411,8 +412,8 @@ E2E **不在门禁里**：它需要真实后端 + 共享库，CI 没有这些环
 | 密码哈希 | PBKDF2-HMAC-SHA256（`pbkdf2$600000$salt$digest`，600000 次迭代、32 字节派生、16 字节随机盐；校验时拒绝旧 `sha256$` 与低于 100000 次迭代的记录） | 如需更强 KDF 换 argon2id；换算法时要同时改签发与校验并重设种子 |
 | Token | 自签 HMAC-SHA256 紧凑串，**不是标准 JWT**（无 header 段） | 需要标准 JWT 时统一改签发与校验两端 |
 | sqlc | `apps/api/sqlc.yaml` 已配置但未启用，repo 全是手写 SQL | 启用即要重写 repo 层，别半途混用 |
-| 集成 / E2E | repo 集成测试 8 文件、30 个测试函数（DB 集成 25 + 纯函数 5），**已进 CI**（`mysql:8.4` service + 迁移 + DSN，0 SKIP 由清单校验强制）；E2E 主链路与运营后台已建（真后端 + 共享库），仍**未**进 CI | E2E 若要进 CI，需先给 CI 一个可用的 MySQL 服务容器与种子导入步骤 |
-| 部署 | compose 三服务均带 healthcheck（mysql/api/web），首次初始化按 01..11 挂载迁移后由 `99_seed.sh` 导入 seed（`SEED_ON_INIT=0` 关），端口 `${API_PORT:-8080}` / `${WEB_PORT:-8088}` / `${MYSQL_PORT:-3307}`；nginx 显式 90s 代理超时 + `resolver 127.0.0.11` 变量 `proxy_pass`；根 `.dockerignore` + Dockerfile 只 COPY 源码（web 镜像不再带入宿主 node_modules）；本机 Docker 引擎不可用（缺 WSL2），容器未实跑，替代证据见 `docs/deploy/部署冒烟记录.md` 与 `docs/deploy/P5-测试与部署-整改记录.md` | 在有 Docker 的机器补一次 `down -v && up -d --build` 实跑截图（含 `ps` 三服务 healthy、浏览器经 nginx 访问）；E2E 仍未进 CI |
+| 集成 / E2E | repo 集成测试 9 文件、46 个测试函数（DB 集成 39 + 纯函数 7），**已进 CI**（`mysql:8.4` service + 迁移 + DSN，0 SKIP 由清单校验强制）；E2E 主链路与运营后台已建（真后端 + 共享库），仍**未**进 CI | E2E 若要进 CI，需先给 CI 一个可用的 MySQL 服务容器与种子导入步骤 |
+| 部署 | compose 三服务均带 healthcheck（mysql/api/web），首次初始化按 01..12 挂载迁移后由 `99_seed.sh` 导入 seed（`SEED_ON_INIT=0` 关），端口 `${API_PORT:-8080}` / `${WEB_PORT:-8088}` / `${MYSQL_PORT:-3307}`；nginx 显式 90s 代理超时 + `resolver 127.0.0.11` 变量 `proxy_pass`；根 `.dockerignore` + Dockerfile 只 COPY 源码（web 镜像不再带入宿主 node_modules）；本机 Docker 引擎不可用（缺 WSL2），容器未实跑，替代证据见 `docs/deploy/部署冒烟记录.md` 与 `docs/deploy/P5-测试与部署-整改记录.md` | 在有 Docker 的机器补一次 `down -v && up -d --build` 实跑截图（含 `ps` 三服务 healthy、浏览器经 nginx 访问）；E2E 仍未进 CI |
 | 前端包体 | `vite build` 单包约 540 kB（gzip 163 kB）+ CSS 354 kB（gzip 54 kB）；移除 ECharts 后已从 1.95 MB 降下来，仍略超 500 kB 警告。 | 用路由级 `import()` 分包；预算从 gzip 163 kB 起算 |
 | 会话存储 | token 存在 `localStorage['gtp_session']`（`lib/session.ts`），写入失败会返回 `false` 并由登录页提示「浏览器存储不可用」；未上 HttpOnly Cookie（需要后端发 Cookie + CSRF 双改） | 若要防 XSS 窃 token，后端改发 `HttpOnly; Secure; SameSite=Lax` Cookie 并按 `SameSite` 补 CSRF 校验；前端同时去掉 `localStorage` 读取 |
 | 内容安全策略 | `apps/web/index.html` 与 nginx 配置都没有 CSP / `X-Frame-Options` | 加 `Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'`，先以 report-only 跑一轮再收紧 |
