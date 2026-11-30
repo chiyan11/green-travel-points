@@ -51,6 +51,11 @@ endif
 
 |事件总线|
 :Worker 投递 OrderPlaced;
+:INSERT event_outbox (OrderCreated, 同事务);
+:提交事务;
+
+|事件总线|
+:Worker 投递 OrderCreated;
 :消费方：通知商户 / 生成核销凭证 / 累计报表;
 note right
   消费失败不回滚扣分——

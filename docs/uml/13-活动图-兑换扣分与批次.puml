@@ -105,6 +105,7 @@ note right
 end note
 
 :INSERT event_outbox(topic='OrderPlaced');
+:INSERT event_outbox(topic='OrderCreated');
 :COMMIT;
 
 |#FFF6E5|OrderHandler（httpserver）|

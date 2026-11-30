@@ -129,6 +129,32 @@ func (h adminHandler) listOrders(w http.ResponseWriter, r *http.Request) {
 	OK(w, res)
 }
 
+func (h adminHandler) listDeadLetters(w http.ResponseWriter, r *http.Request) {
+	page, pageSize, ok := parsePaging(w, r)
+	if !ok {
+		return
+	}
+	res, err := h.store.ListDeadLetters(r.Context(), page, pageSize)
+	if err != nil {
+		failFromStore(w, h.logger, err)
+		return
+	}
+	OK(w, res)
+}
+
+func (h adminHandler) replayDeadLetter(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil || id <= 0 {
+		Fail(w, http.StatusBadRequest, CodeInvalidArgument, "事件 ID 非法")
+		return
+	}
+	if err := h.store.ReplayDeadLetter(r.Context(), id); err != nil {
+		failFromStore(w, h.logger, err)
+		return
+	}
+	OK(w, map[string]int64{"id": id})
+}
+
 // transition 按状态机流转订单：POST /api/v1/admin/orders/{id}/{action}
 // action ∈ confirm(→PAID) / ship(→SHIPPED) / complete(→COMPLETED)
 func (h adminHandler) transition(action, target string) http.HandlerFunc {

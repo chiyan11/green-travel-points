@@ -85,6 +85,14 @@ npm run gen:api     # 读 ../../docs/api/openapi.yaml，生成 src/types/api.ts�
 3. 锁后复核：商品在线 / 库存 > 0 / `balance - frozen ≥ 价格` / 未超 `limit_per_user`；
 4. 写 `redeem_order` + `point_txn(REDEEM)` + 扣余额 + 扣库存 + 按 FIFO 消耗 `point_batch`；
 5. 写 `event_outbox(OrderPlaced)`，提交。
+5. 写 `event_outbox(OrderCreated)`，提交。订单此时仍是 `PENDING`，不能发送 `OrderPaid`。
+
+管理员 Outbox 运维接口（需 ADMIN）：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/v1/admin/outbox/dead-letters?page=&pageSize=` | 查询进入死信的事件，返回分页记录与原始 payload |
+| POST | `/api/v1/admin/outbox/{id}/replay` | 仅重置指定死信的 attempts、租约和错误状态，使其回到待投递状态 |
 
 批次一致性（BR-11）：
 - 扣减严格按 `expires_at, id` 升序（真 FIFO），每笔消耗写入 `point_batch_txn`（`amount` 为负）；

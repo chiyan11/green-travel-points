@@ -9,14 +9,15 @@ participant "Outbox Worker\n(eventbus.Worker)" as W
 participant "Outbox\n(repo/outbox.go)" as O
 database "MySQL\n(event_outbox)" as DB
 actor "运营管理员" as A
-participant "AdminHandler\n(目标：死信管理)" as H
+participant "AdminHandler\n(死信管理)" as H
 
 W -> O : Dispatch(ctx, limit=50,\n maxAttempts=5, handler)
-O -> DB : BEGIN
+O -> DB : BEGIN（仅认领事件）
 O -> DB : SELECT ... FROM event_outbox\nWHERE dispatched_at IS NULL\nAND dead_letter_at IS NULL\nAND available_at <= NOW(3)\nORDER BY id LIMIT ? FOR UPDATE SKIP LOCKED
 DB --> O : events
+O -> DB : COMMIT（释放行锁）
 loop 每条事件
-  O -> O : handler(event)
+  O -> O : handler(event)（事务外）
   alt 处理成功
     O -> DB : UPDATE event_outbox\nSET dispatched_at=NOW(3), last_error=NULL
   else 处理失败
@@ -28,22 +29,21 @@ loop 每条事件
     end
   end
 end
-O -> DB : COMMIT
 O --> W : processed
 
-A -> H : 查看积压 / 死信
-H -> DB : SELECT ... WHERE dispatched_at IS NULL\nOR dead_letter_at IS NOT NULL（目标态）
+A -> H : 查看死信
+H -> DB : SELECT ... WHERE dead_letter_at IS NOT NULL
 A -> H : 手动重放某条死信
-H -> DB : UPDATE event_outbox\nSET dead_letter_at=NULL, attempts=0, available_at=NOW(3)\nWHERE id=?（目标态）
-H -> DB : INSERT audit_log(EVENT_REPLAY)
+H -> DB : UPDATE event_outbox\nSET dead_letter_at=NULL, attempts=0, available_at=NOW(3),\n lease_token=NULL, lease_until=NULL\nWHERE id=?
 
 note over W, DB
   Worker 已实现：启动即跑一轮，之后每 2s 轮询；批大小 50；
   失败按 1/2/4/8... 秒指数退避（上限 300s），5 次后进死信。
 end note
 note over H, DB
-  **管理接口未实现**：当前没有死信查询/手动重放的 HTTP 接口与页面，
-  也没有重放审计；H 与最后两步属目标态。
+  管理接口已实现：GET 死信列表，POST 单条重放。
+  当前接口只重置 Outbox 状态，不写重放审计；
+  真实业务消费者未接入，Worker 不随服务启动。
 end note
 
 @enduml

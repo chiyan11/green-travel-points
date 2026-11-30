@@ -114,6 +114,8 @@ func NewRouter(opt Options) http.Handler {
 				r.Post("/admin/points/expire", admin.expirePoints)
 				r.Post("/admin/points/adjust", admin.adjustPoints)
 				r.Get("/admin/audit-logs", admin.auditLogs)
+				r.Get("/admin/outbox/dead-letters", admin.listDeadLetters)
+				r.Post("/admin/outbox/{id}/replay", admin.replayDeadLetter)
 				r.Get("/admin/config", admin.listConfig)
 				r.Put("/admin/config", admin.updateConfig)
 				r.Put("/admin/travel-modes/{code}", admin.updateTravelMode)

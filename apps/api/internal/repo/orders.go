@@ -29,6 +29,7 @@ const orderColumns = `id, user_id, order_no, product_id, sku_id, product_name, s
 //  3. 锁后复核：商品在线、库存 > 0、balance - frozen ≥ 价格、未超限兑（BR-09）；
 //  4. 写订单 + REDEEM 流水 + 扣余额 + 扣库存 + 消耗积分批次；
 //  5. 写 event_outbox(OrderPlaced)，提交。
+//  5. 写 event_outbox(OrderCreated)，提交。
 func (s *Store) CreateOrder(ctx context.Context, in app.CreateOrderInput) (app.Order, bool, error) {
 	if in.IdempotencyKey != "" {
 		o, err := s.findOrderByIdem(ctx, in.UserID, in.IdempotencyKey)
@@ -208,6 +209,7 @@ func (s *Store) CreateOrder(ctx context.Context, in app.CreateOrderInput) (app.O
 		return app.Order{}, false, err
 	}
 	if err := insertOutbox(ctx, tx, eventbus.TopicOrderPlaced, "order", orderNo, map[string]any{
+	if err := insertOutbox(ctx, tx, eventbus.TopicOrderCreated, "order", orderNo, map[string]any{
 		"orderNo":   orderNo,
 		"userId":    in.UserID,
 		"skuId":     skuID,

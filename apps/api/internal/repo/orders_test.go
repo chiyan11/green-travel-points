@@ -235,6 +235,8 @@ func TestCreateOrderSuccess(t *testing.T) {
 	}
 	if got := mustQueryInt(t, store.db, `SELECT COUNT(*) FROM event_outbox WHERE topic = 'OrderPlaced'`); got != 1 {
 		t.Fatalf("OrderPlaced 事件数 = %d，期望 1", got)
+	if got := mustQueryInt(t, store.db, `SELECT COUNT(*) FROM event_outbox WHERE topic = 'OrderCreated'`); got != 1 {
+		t.Fatalf("OrderCreated 事件数 = %d，期望 1", got)
 	}
 	assertBatchLedgerBalanced(t, store.db)
 }

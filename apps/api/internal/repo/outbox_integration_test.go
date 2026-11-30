@@ -10,8 +10,47 @@ import (
 	"testing"
 	"time"
 
+	"greentravelpoints/internal/app"
 	"greentravelpoints/internal/eventbus"
 )
+
+func TestOutboxDeadLetterListAndReplay(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO event_outbox
+			(topic, aggregate_type, aggregate_id, payload, attempts, last_error, dead_letter_at)
+		VALUES ('TestDeadLetter', 'test', 'replay', '{"eventId":1}', 3, 'failed', NOW(3))`); err != nil {
+		t.Fatal(err)
+	}
+	id := mustQueryInt(t, store.db, "SELECT id FROM event_outbox WHERE aggregate_id = 'replay'")
+
+	page, err := store.ListDeadLetters(ctx, 1, 20)
+	if err != nil || page.Total != 1 || len(page.Items) != 1 ||
+		page.Items[0].ID != id || string(page.Items[0].Payload) != `{"eventId":1}` {
+		t.Fatalf("dead letters=%+v err=%v", page, err)
+	}
+	if err := store.ReplayDeadLetter(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	var attempts int
+	var dispatchedAt, deadLetterAt, leaseUntil sql.NullTime
+	var lastError sql.NullString
+	if err := store.db.QueryRowContext(ctx, `
+		SELECT attempts, dispatched_at, dead_letter_at, lease_until, last_error
+		FROM event_outbox WHERE id = ?`, id,
+	).Scan(&attempts, &dispatchedAt, &deadLetterAt, &leaseUntil, &lastError); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 0 || dispatchedAt.Valid || deadLetterAt.Valid || leaseUntil.Valid || lastError.Valid {
+		t.Fatalf("replayed event state: attempts=%d dispatched=%v dead=%v lease=%v error=%v",
+			attempts, dispatchedAt, deadLetterAt, leaseUntil, lastError)
+	}
+	mustExec(t, store.db, `UPDATE event_outbox SET dispatched_at = NOW(3) WHERE id = ?`, id)
+	if err := store.ReplayDeadLetter(ctx, id); !errors.Is(err, app.ErrNotFound) {
+		t.Fatalf("replay of non-dead-letter event error = %v, want ErrNotFound", err)
+	}
+}
 
 func TestOutboxDispatchRetryAndDeadLetter(t *testing.T) {
 	store := newTestStore(t)

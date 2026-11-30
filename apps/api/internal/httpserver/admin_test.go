@@ -40,6 +40,9 @@ type fakeAdmin struct {
 	updateMode   func(operatorID int64, code string, in app.TravelModeUpdate) (app.TravelMode, error)
 	adjustFn     func(operatorID int64, in app.AdjustPointsInput) (app.AdjustResult, error)
 	auditFn      func(q app.AuditQuery) (app.Page[app.AuditLog], error)
+	deadLetters  app.Page[app.OutboxDeadLetter]
+	deadLetterFn func(page, pageSize int) (app.Page[app.OutboxDeadLetter], error)
+	replayFn     func(id int64) error
 	reconcile    app.ReconcileResult
 	err          error
 }
@@ -121,6 +124,20 @@ func (f fakeAdmin) ListAuditLogs(_ context.Context, q app.AuditQuery) (app.Page[
 	return f.audits, f.err
 }
 
+func (f fakeAdmin) ListDeadLetters(_ context.Context, page, pageSize int) (app.Page[app.OutboxDeadLetter], error) {
+	if f.deadLetterFn != nil {
+		return f.deadLetterFn(page, pageSize)
+	}
+	return f.deadLetters, f.err
+}
+
+func (f fakeAdmin) ReplayDeadLetter(_ context.Context, id int64) error {
+	if f.replayFn != nil {
+		return f.replayFn(id)
+	}
+	return f.err
+}
+
 func newAdminRouter(admin app.AdminStore, roles app.RoleStore) http.Handler {
 	return NewRouter(Options{
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -137,6 +154,46 @@ func TestAdminRequiresUser(t *testing.T) {
 	rec, env := doJSON(t, h, http.MethodGet, "/api/v1/admin/products", "", nil)
 	if rec.Code != http.StatusUnauthorized || env.Code != CodeUnauthorized {
 		t.Fatalf("期望 401/UNAUTHORIZED，实际 %d/%s", rec.Code, env.Code)
+	}
+}
+
+func TestAdminDeadLettersAndReplay(t *testing.T) {
+	var replayed int64
+	admin := fakeAdmin{
+		deadLetters: app.Page[app.OutboxDeadLetter]{
+			Items: []app.OutboxDeadLetter{{ID: 7, Topic: "TripVerified", Attempts: 5}},
+			Page:  1, PageSize: 20, Total: 1,
+		},
+		replayFn: func(id int64) error { replayed = id; return nil },
+	}
+	h := newAdminRouter(admin, fakeRoles{role: "ADMIN"})
+	headers := map[string]string{"X-User-Id": "1002"}
+	rec, env := doJSON(t, h, http.MethodGet, "/api/v1/admin/outbox/dead-letters", "", headers)
+	if rec.Code != http.StatusOK || env.Code != CodeOK {
+		t.Fatalf("dead letters: status=%d code=%s", rec.Code, env.Code)
+	}
+	var page app.Page[app.OutboxDeadLetter]
+	if err := json.Unmarshal(env.Data, &page); err != nil || page.Total != 1 || page.Items[0].ID != 7 {
+		t.Fatalf("dead letter response = %+v, err=%v", page, err)
+	}
+	rec, env = doJSON(t, h, http.MethodPost, "/api/v1/admin/outbox/7/replay", "", headers)
+	if rec.Code != http.StatusOK || env.Code != CodeOK || replayed != 7 {
+		t.Fatalf("replay: status=%d code=%s id=%d", rec.Code, env.Code, replayed)
+	}
+}
+
+func TestAdminDeadLetterReplayAuthorizationAndInput(t *testing.T) {
+	h := newAdminRouter(fakeAdmin{}, fakeRoles{role: "CITIZEN"})
+	rec, env := doJSON(t, h, http.MethodPost, "/api/v1/admin/outbox/7/replay", "",
+		map[string]string{"X-User-Id": "1001"})
+	if rec.Code != http.StatusForbidden || env.Code != CodeForbidden {
+		t.Fatalf("expected admin-only endpoint, got %d/%s", rec.Code, env.Code)
+	}
+	h = newAdminRouter(fakeAdmin{}, fakeRoles{role: "ADMIN"})
+	rec, env = doJSON(t, h, http.MethodPost, "/api/v1/admin/outbox/0/replay", "",
+		map[string]string{"X-User-Id": "1002"})
+	if rec.Code != http.StatusBadRequest || env.Code != CodeInvalidArgument {
+		t.Fatalf("expected invalid event id, got %d/%s", rec.Code, env.Code)
 	}
 }
 

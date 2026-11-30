@@ -40,6 +40,46 @@ func TestSummaryTravelOnlyWithUTCSession(t *testing.T) {
 	}
 }
 
+func TestSummaryAndDailyCarbonUseApplicationDayWithUTCDatabase(t *testing.T) {
+	store := newTestStore(t)
+	store.db.SetMaxOpenConns(1)
+	mustExec(t, store.db, "SET SESSION time_zone = '+00:00'")
+	mustExec(t, store.db,
+		"UPDATE point_txn SET occurred_at = DATE_SUB(NOW(3), INTERVAL 2 DAY) WHERE account_id = ?", testAccountID)
+
+	now := time.Now()
+	yesterday := now.AddDate(0, 0, -1)
+	trip, err := store.CreateTrip(context.Background(), app.CreateTripInput{
+		UserID: testUserID, Mode: "walk", DistanceKm: 0.1,
+		TraveledAt: yesterday,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	summary, err := store.Summary(context.Background(), testUserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	points, err := store.DailyCarbon(context.Background(), testUserID, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var todayGrams, yesterdayGrams float64
+	for _, point := range points {
+		switch point.Date {
+		case startOfDay(now).Format("2006-01-02"):
+			todayGrams = point.Grams
+		case startOfDay(yesterday).Format("2006-01-02"):
+			yesterdayGrams = point.Grams
+		}
+	}
+	if summary.EarnedToday != 0 || todayGrams != 0 || yesterdayGrams != trip.CarbonSavedGrams {
+		t.Fatalf("summary=%+v today=%v yesterday=%v trip=%+v",
+			summary, todayGrams, yesterdayGrams, trip)
+	}
+}
+
 func TestTripTimestampsUseApplicationClock(t *testing.T) {
 	store := newTestStore(t)
 	store.db.SetMaxOpenConns(1)

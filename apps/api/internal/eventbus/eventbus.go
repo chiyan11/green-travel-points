@@ -24,6 +24,14 @@ const (
 	TopicOrderPlaced     = "OrderPlaced"     // 兑换下单成功（订单仍 PENDING，待商户确认）
 	TopicOrderCancelled  = "OrderCancelled"  // 订单取消，积分原路退回
 	TopicOrderCompleted  = "OrderCompleted"  // 订单已完成核销（运营后台）
+	TopicTripVerified   = "TripVerified"   // 行程核验通过，已算碳减排
+	TopicPointsGranted  = "PointsGranted"  // 积分已发放
+	TopicOrderCreated   = "OrderCreated"   // 兑换订单已创建，待商户确认
+	TopicOrderShipped   = "OrderShipped"   // 订单已发货
+	TopicOrderConfirmed = "OrderConfirmed" // 商户已确认订单（运营后台）
+	TopicOrderPaid      = "OrderPaid"      // 订单已支付（仅在真实支付事件接入后使用）
+	TopicOrderCancelled = "OrderCancelled" // 订单取消，积分原路退回
+	TopicOrderCompleted = "OrderCompleted" // 订单已完成核销（运营后台）
 )
 
 // Event 对应 event_outbox 表的一行。

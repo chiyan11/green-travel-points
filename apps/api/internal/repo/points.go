@@ -152,12 +152,12 @@ func (s *Store) DailyCarbon(ctx context.Context, userID int64, days int) ([]app.
 	start := today.AddDate(0, 0, -(days - 1))
 
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT DATE_FORMAT(cr.computed_at, '%Y-%m-%d') AS d,
+		`SELECT DATE_FORMAT(tr.started_at, '%Y-%m-%d') AS d,
 		        COALESCE(SUM(cr.carbon_saved_g), 0) AS grams
 		 FROM carbon_record cr
 		 JOIN trip_record tr ON tr.id = cr.trip_id
-		 WHERE tr.user_id = ? AND tr.status = 'VALID' AND cr.computed_at >= ?
-		 GROUP BY d`, userID, start)
+		 WHERE tr.user_id = ? AND tr.status = 'VALID' AND tr.started_at >= ? AND tr.started_at < ?
+		 GROUP BY d`, userID, start, today.AddDate(0, 0, 1))
 	if err != nil {
 		return nil, err
 	}

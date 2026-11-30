@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 
+	"greentravelpoints/internal/app"
 	"greentravelpoints/internal/eventbus"
 )
 
@@ -18,6 +20,64 @@ type Outbox struct {
 }
 
 func NewOutbox(db *sql.DB) *Outbox { return &Outbox{db: db} }
+
+func (s *Store) ListDeadLetters(ctx context.Context, page, pageSize int) (app.Page[app.OutboxDeadLetter], error) {
+	page, pageSize = normalizePage(page, pageSize)
+	var total int64
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM event_outbox WHERE dead_letter_at IS NOT NULL`).Scan(&total); err != nil {
+		return app.Page[app.OutboxDeadLetter]{}, err
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, topic, aggregate_type, aggregate_id, payload, attempts,
+		       COALESCE(last_error, ''), dead_letter_at, created_at
+		FROM event_outbox
+		WHERE dead_letter_at IS NOT NULL
+		ORDER BY dead_letter_at, id
+		LIMIT ? OFFSET ?`, pageSize, (page-1)*pageSize)
+	if err != nil {
+		return app.Page[app.OutboxDeadLetter]{}, err
+	}
+	defer rows.Close()
+	items := make([]app.OutboxDeadLetter, 0, pageSize)
+	for rows.Next() {
+		var item app.OutboxDeadLetter
+		if err := rows.Scan(&item.ID, &item.Topic, &item.AggregateType, &item.AggregateID,
+			&item.Payload, &item.Attempts, &item.LastError, &item.DeadLetterAt, &item.CreatedAt); err != nil {
+			return app.Page[app.OutboxDeadLetter]{}, err
+		}
+		if !json.Valid(item.Payload) {
+			return app.Page[app.OutboxDeadLetter]{}, fmt.Errorf("outbox event %d has invalid JSON payload", item.ID)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return app.Page[app.OutboxDeadLetter]{}, err
+	}
+	return app.Page[app.OutboxDeadLetter]{Items: items, Page: page, PageSize: pageSize, Total: total}, nil
+}
+
+func (s *Store) ReplayDeadLetter(ctx context.Context, id int64) error {
+	if id <= 0 {
+		return app.ErrInvalidInput
+	}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE event_outbox
+		SET attempts = 0, available_at = NOW(3), dispatched_at = NULL,
+		    dead_letter_at = NULL, last_error = NULL, lease_token = NULL, lease_until = NULL
+		WHERE id = ? AND dead_letter_at IS NOT NULL`, id)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return app.ErrNotFound
+	}
+	return nil
+}
 
 // Dispatch 逐条短事务认领事件，处理器在事务外执行。租约过期后可能重复投递，消费者必须幂等。
 func (s *Outbox) Dispatch(ctx context.Context, limit, maxAttempts int, handler eventbus.Handler) (int, error) {

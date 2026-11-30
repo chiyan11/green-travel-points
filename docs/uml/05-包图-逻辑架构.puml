@@ -62,7 +62,9 @@ note right of eventbus
   **Worker 已实现，业务消费未接入**
   repo 在业务事务内写 event_outbox；
   eventbus 提供 Topic / Event / Handler，并运行轮询、
-  重试、退避与死信处理；业务 handler 目前只记日志。
+  重试、退避与死信处理；当前未启动 Worker，
+  也未接入真实业务消费者。
+  管理员可查询并重置死信状态，重放审计仍待补。
   设计目标见设计说明书 §2.1.1，缺口见 §4 DEV-04。
 end note
 
