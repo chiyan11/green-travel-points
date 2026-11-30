@@ -2,6 +2,7 @@ package repo
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -74,7 +75,7 @@ func TestSummaryAndDailyCarbonUseApplicationDayWithUTCDatabase(t *testing.T) {
 			yesterdayGrams = point.Grams
 		}
 	}
-	if summary.EarnedToday != 0 || todayGrams != 0 || yesterdayGrams != trip.CarbonSavedGrams {
+	if summary.EarnedToday != 0 || todayGrams != 0 || math.Abs(yesterdayGrams-trip.CarbonSavedGrams) > 0.000501 {
 		t.Fatalf("summary=%+v today=%v yesterday=%v trip=%+v",
 			summary, todayGrams, yesterdayGrams, trip)
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"strings"
@@ -26,9 +27,14 @@ func TestOutboxDeadLetterListAndReplay(t *testing.T) {
 	id := mustQueryInt(t, store.db, "SELECT id FROM event_outbox WHERE aggregate_id = 'replay'")
 
 	page, err := store.ListDeadLetters(ctx, 1, 20)
-	if err != nil || page.Total != 1 || len(page.Items) != 1 ||
-		page.Items[0].ID != id || string(page.Items[0].Payload) != `{"eventId":1}` {
+	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].ID != id {
 		t.Fatalf("dead letters=%+v err=%v", page, err)
+	}
+	var payload struct {
+		EventID int `json:"eventId"`
+	}
+	if err := json.Unmarshal(page.Items[0].Payload, &payload); err != nil || payload.EventID != 1 {
+		t.Fatalf("dead letter payload=%s err=%v", page.Items[0].Payload, err)
 	}
 	if err := store.ReplayDeadLetter(ctx, id); err != nil {
 		t.Fatal(err)
