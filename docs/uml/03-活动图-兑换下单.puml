@@ -46,11 +46,11 @@ endif
 :UPDATE point_account SET balance = balance − 所需积分;
 :UPDATE product_sku SET stock = stock − 1;
 :INSERT redeem_order (status = PENDING, 订单号, 核销码);
-:INSERT event_outbox (OrderPaid, 同事务);
+:INSERT event_outbox (OrderPlaced, 同事务);
 :提交事务;
 
 |事件总线|
-:Worker 投递 OrderPaid;
+:Worker 投递 OrderPlaced;
 :消费方：通知商户 / 生成核销凭证 / 累计报表;
 note right
   消费失败不回滚扣分——

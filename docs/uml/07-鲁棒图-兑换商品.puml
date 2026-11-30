@@ -55,7 +55,7 @@ C3 --> E3 : UPDATE balance
 C3 --> E7 : FIFO 扣减 remaining
 C3 --> E8 : INSERT 批次消耗明细
 C1 --> E5 : 创建订单（PENDING）
-C1 --> E6 : 写入 OrderPaid 事件（同事务）
+C1 --> E6 : 写入 OrderPlaced 事件（同事务）
 C1 --> B3 : 返回订单号 + 核销码
 
 note bottom of C1

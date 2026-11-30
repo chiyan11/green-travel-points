@@ -84,7 +84,7 @@ npm run gen:api     # 读 ../../docs/api/openapi.yaml，生成 src/types/api.ts�
 2. `point_account` 行锁 → `product_sku` 行锁（固定顺序防死锁）；
 3. 锁后复核：商品在线 / 库存 > 0 / `balance - frozen ≥ 价格` / 未超 `limit_per_user`；
 4. 写 `redeem_order` + `point_txn(REDEEM)` + 扣余额 + 扣库存 + 按 FIFO 消耗 `point_batch`；
-5. 写 `event_outbox(OrderPaid)`，提交。
+5. 写 `event_outbox(OrderPlaced)`，提交。
 
 批次一致性（BR-11）：
 - 扣减严格按 `expires_at, id` 升序（真 FIFO），每笔消耗写入 `point_batch_txn`（`amount` 为负）；
