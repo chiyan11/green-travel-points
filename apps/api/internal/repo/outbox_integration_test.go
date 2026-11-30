@@ -58,6 +58,70 @@ func TestOutboxDeadLetterListAndReplay(t *testing.T) {
 	}
 }
 
+func TestOutboxBusinessHandlerDispatchAndReplay(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	order, _, err := store.CreateOrder(ctx, app.CreateOrderInput{
+		UserID: testUserID, ProductID: testProductID, Receiver: "测试收货人",
+		IdempotencyKey: "outbox-handler",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orderEventID := mustQueryInt(t, store.db,
+		"SELECT id FROM event_outbox WHERE topic = 'OrderCreated' AND aggregate_id = ?",
+		order.OrderNo)
+	handler := NewOutboxHandler(store)
+	outbox := NewOutbox(store.db)
+	if _, err := outbox.Dispatch(ctx, 1, 3, handler); err != nil {
+		t.Fatal(err)
+	}
+	var dispatched bool
+	if err := store.db.QueryRowContext(ctx,
+		"SELECT dispatched_at IS NOT NULL FROM event_outbox WHERE id = ?", orderEventID,
+	).Scan(&dispatched); err != nil {
+		t.Fatal(err)
+	}
+	if !dispatched {
+		t.Fatal("OrderCreated event was not dispatched")
+	}
+
+	mustExec(t, store.db, `INSERT INTO event_outbox
+		(topic, aggregate_type, aggregate_id, payload, available_at)
+		VALUES ('UnsupportedTopic', 'order', ?, '{}', NOW(3))`, order.OrderNo)
+	failedID := mustQueryInt(t, store.db,
+		"SELECT id FROM event_outbox WHERE topic = 'UnsupportedTopic' AND aggregate_id = ?",
+		order.OrderNo)
+	if _, err := outbox.Dispatch(ctx, 1, 1, handler); err != nil {
+		t.Fatal(err)
+	}
+	var dead bool
+	if err := store.db.QueryRowContext(ctx,
+		"SELECT dead_letter_at IS NOT NULL FROM event_outbox WHERE id = ?", failedID,
+	).Scan(&dead); err != nil {
+		t.Fatal(err)
+	}
+	if !dead {
+		t.Fatal("failed event did not enter dead letter")
+	}
+	if err := store.ReplayDeadLetter(ctx, failedID); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, store.db,
+		"UPDATE event_outbox SET topic = 'OrderCreated' WHERE id = ?", failedID)
+	if _, err := outbox.Dispatch(ctx, 1, 1, handler); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx,
+		"SELECT dispatched_at IS NOT NULL FROM event_outbox WHERE id = ?", failedID,
+	).Scan(&dispatched); err != nil {
+		t.Fatal(err)
+	}
+	if !dispatched {
+		t.Fatal("replayed event was not dispatched")
+	}
+}
+
 func TestOutboxDispatchRetryAndDeadLetter(t *testing.T) {
 	store := newTestStore(t)
 	var logs bytes.Buffer

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"greentravelpoints/internal/config"
+	"greentravelpoints/internal/eventbus"
 	"greentravelpoints/internal/httpserver"
 	"greentravelpoints/internal/repo"
 )
@@ -65,6 +66,7 @@ func run() error {
 
 	// P3 业务：商品目录、积分查询、兑换订单共用同一个 Store。
 	store := repo.New(db)
+	outbox := repo.NewOutbox(db)
 
 	srv := &http.Server{
 		Addr: cfg.HTTPAddr,
@@ -100,6 +102,7 @@ func run() error {
 		logger.Info("已启用定时过期清算", "interval", cfg.PointsExpireInterval)
 		go runPointsExpirer(ctx, store, logger, cfg.PointsExpireInterval)
 	}
+	go eventbus.NewWorker(outbox, repo.NewOutboxHandler(store), logger).Run(ctx)
 
 	errCh := make(chan error, 1)
 	go func() {
