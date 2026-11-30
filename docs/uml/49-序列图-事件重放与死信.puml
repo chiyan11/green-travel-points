@@ -43,7 +43,7 @@ end note
 note over H, DB
   管理接口已实现：GET 死信列表，POST 单条重放。
   当前接口只重置 Outbox 状态，不写重放审计；
-  真实业务消费者未接入，Worker 不随服务启动。
+  Worker 随服务启动，消费者按 topic 只确认聚合存在。
 end note
 
 @enduml

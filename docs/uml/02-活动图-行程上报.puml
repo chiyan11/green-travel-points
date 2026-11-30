@@ -56,13 +56,13 @@ endif
 fork
   :INSERT point_txn 之外的关联记录\n（成就 / 统计）;
 fork again
-  :INSERT event_outbox (TripVerified, PointsGranted);
+  :INSERT event_outbox (TripVerified);
 end fork
 :提交事务;
 
 |事件总线|
 :Worker 轮询 outbox 投递事件;
-:按 event_id 幂等消费\n（统计 / 徽章 / 通知）;
+:按 topic 确认聚合存在\n（统计 / 徽章 / 通知为目标态）;
 
 |市民|
 :返回 200 {碳减排量, 本次积分, capped 标记};

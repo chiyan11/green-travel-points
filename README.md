@@ -12,10 +12,10 @@
 > 把一次「步行 / 骑行 / 地铁 / 公交 / 共享单车」出行，变成可计量、可核查、可兑换的碳资产。
 > 后端 Go + chi，前端 React + TypeScript 7 + Vite，MySQL 8 持久化，采用事务性发件箱（Outbox）落地教学级事件驱动架构。
 
-**当前进度：Sprint 0–S2 文档已补齐（需求规格 + 设计规格 + 用户故事地图/Backlog）；后端主链路与商城主体已实现；Outbox Worker 已支持轮询、重试和死信；repo 集成测试已接入 CI 的 MySQL 服务实际执行；Compose 已编入 mysql/api/web 三服务，本机缺 Docker 引擎故未做容器实跑（改用空库重放迁移 + API 冒烟取证，见 [部署冒烟记录](docs/deploy/部署冒烟记录.md)）。**
+**当前进度：Sprint 0–S5 文档与主体功能已落地；后端主链路、商城、运营后台与 Outbox 事件链路均已实现，Worker 随服务启动并由确认型消费者按 topic 处理；repo 集成测试已接入 CI 的 MySQL 服务实际执行；Compose 已编入 mysql/api/web 三服务，本机缺 Docker 引擎故未做容器实跑（改用空库重放迁移 + API 冒烟取证，见 [部署冒烟记录](docs/deploy/部署冒烟记录.md)）。**
 
 已实现：认证 / 行程上报与碳核算 / 积分账本与查询 / 商品目录 / 兑换订单与状态机 / 运营后台（含积分对账）；
-待补齐：Outbox 业务处理器与幂等消费者（业务消费者接入前 Worker 不启动；短事务租约已由 PR #46 落地）、E2E 接入 CI、容器实跑截图。前端 service 均已联调真实接口；repo 集成测试由 `REPO_TEST_DSN` 门控（CI 已注入，覆盖 39 个数据库用例与 7 个纯函数用例），消费者主链路 E2E（含 11 张验收截图）与运营后台 E2E 都已落地。
+待补齐：Outbox 重放的审计与外部告警（重放本身已可用）、E2E 接入 CI、容器实跑截图。前端 service 均已联调真实接口；repo 集成测试由 `REPO_TEST_DSN` 门控（CI 已注入，覆盖 46 个数据库用例与 3 个纯函数用例），消费者主链路 E2E（含 11 张验收截图）与运营后台 E2E 都已落地。
 
 进度与偏差详见 [Sprint 0 骨架说明](docs/Sprint0-骨架说明.md)，分工详见 [项目分工与迭代计划](docs/项目分工与迭代计划.md)，接口细节见 [P3 接口说明](docs/api/README.md)。
 
@@ -78,7 +78,7 @@ flowchart LR
 | --- | --- | --- |
 | G1 | 5 种出行方式的碳减排与积分结果唯一且可复现 | `apps/api/internal/domain` 单测全绿，与需求文档数值表逐行对照 |
 | G2 | 账本等价恒等式任何时刻成立 | 对账命令输出"偏差 0" |
-| G3 | 50 并发兑换同一 SKU，超卖 = 0 | 并发集成测试报告 |
+| G3 | 20 并发兑换同一 SKU，超卖 = 0（目标 50） | `TestCreateOrderConcurrentNoOversell`（20 并发抢 5 件库存） |
 | G4 | "上报 → 得积分 → 兑换 → 核销"端到端可演示 | E2E 用例 + 演示脚本 |
 | G5 | 核心图表与代码 / 数据库命名一致 | 设计说明书自查表（用例名 ↔ 接口 ↔ 表名） |
 
@@ -95,9 +95,9 @@ flowchart LR
 | M3 积分账本 | 积分核发、账户余额、流水、日上限、过期 |
 | M4 事件总线 | Outbox 表 + Worker + 重试 + 死信 |
 | M5 积分查询 | 余额、流水（分页 / 筛选）、碳减排看板 |
-| M6 商品与库存 | 商品 / SKU 管理、上下架、库存扣减 |
-| M7 兑换与订单 | 兑换下单、幂等、状态机、核销码 |
-| M8 运营后台 | 商品 / 订单 / 参数与审计（后台三屏 + 对应 API）；用户 / 流水 / 报表 / 对账页面未做 |
+| M6 商品与库存 | 商品 / SKU 查看与新建、上下架、库存调整、下单扣减；更新接口已实现，后台编辑表单与删除未做 |
+| M7 兑换与订单 | 兑换下单、幂等、状态机、核销码文本（无二维码） |
+| M8 运营后台 | 商品列表 / 新建商品 / 订单三屏；参数、审计、对账 API 已实现但页面未做；用户 / 流水 / 报表页面未做 |
 | M9–M10 前端 | 用户端页面 + 运营端表格页 |
 
 **明确不做**（避免范围蔓延）
@@ -120,7 +120,7 @@ flowchart LR
 | 后端 | Go + [chi](https://github.com/go-chi/chi) | go 1.24 / chi v5.2.3 | 标准库 `net/http` 语义 + 轻量路由，无框架魔法，便于讲清分层 |
 | 数据访问 | `database/sql`，手写 SQL | mysql 驱动 v1.9.3 | SQL 可见可审；`apps/api/sqlc.yaml` 已就绪但 sqlc 尚未启用 |
 | 迁移 | golang-migrate 风格的 `db/migrations` | — | up / down 成对，可回滚 |
-| 事件 | 事务性 Outbox 表 + 轮询 Worker | — | 业务数据与事件同事务写入；Worker 支持轮询、退避重试和死信，但业务消费者尚未接入，不能保证事件已投递 |
+| 事件 | 事务性 Outbox 表 + 轮询 Worker + 确认型消费者 | — | 业务数据与事件同事务写入；Worker 随服务启动，支持轮询、退避重试、死信与按 topic 分派的确认型消费者 |
 | 前端 | React + TypeScript 7 + Vite + TanStack Query | 19.3 / 7.0.2 / 8.3 / 5.104 | TS7 原生编译器（Go 实现），构建快；Query 统一服务端状态 |
 | 设计系统 | [Astryx](https://astryx.atmeta.com/)（`@astryxdesign/core` + `theme-neutral`，品牌子主题在 `apps/web/src/themes/green-travel/`） | 0.7.17 | `main.tsx` 按层导入 4 份样式表并挂 `Theme` + `LinkProvider`；控件用 Astryx，业务样式仍是一个 `styles.css`（自带设计 token：品牌绿 / 积分琥珀 / 字号阶梯 / 12px 卡片圆角 / 单档阴影），无 StyleX/Tailwind 编译器 |
 | 图形 | 手写线性图标 + CSS 柱状图 | — | `src/components/icons.tsx` 是 24×24 单色 SVG 集合，不引图标库；碳减排趋势用 CSS 柱状（`CarbonTrendChart`，UI 默认近 7 日，接口支持 1–365 天），不引图表库 |
@@ -141,16 +141,16 @@ flowchart LR
 上报行程（单事务）
   INSERT trip_record + INSERT carbon_record + INSERT point_txn
   + 更新 point_account + INSERT event_outbox(type=TripVerified, payload=...)
-Worker 实现支持轮询和重试，但业务消费者未接入前不启动，事件保持待投递。投递时逐条以短事务认领五分钟租约，提交后执行处理器；租约到期可能重复投递，消费者必须幂等。
-  TripVerified → 更新碳减排统计 / 触发成就徽章 / 写排行榜
-  OrderCreated → 通知商户 / 生成核销码（待真实消费者接入）
+Worker 随服务启动，逐条以短事务认领五分钟租约，提交后交给按 topic 分派的确认型消费者；租约到期可能重复投递，消费者必须幂等。
+  TripVerified → 消费者校验 trip_record 存在（统计 / 徽章 / 排行榜为目标态）
+  OrderCreated → 消费者校验订单存在（通知商户 / 核销码为目标态）
 ```
 
-> **实现现状**：行程上报、下单 / 取消、运营流转都在各自事务里 `INSERT event_outbox`；Worker 具备短事务认领、指数退避和死信处理，但真实业务消费者尚未接入，当前不启动 Worker。订单创建只写 `OrderCreated`，不会把 `PENDING` 订单误标为 `OrderPaid`。事件主题统一使用 `eventbus` 常量。
+> **实现现状**：行程上报、下单 / 取消、运营流转都在各自事务里 `INSERT event_outbox`；`cmd/server/main.go` 在启动时调用 `eventbus.NewWorker(outbox, repo.NewOutboxHandler(store), logger).Run(ctx)`，Worker 具备短事务认领、指数退避、死信处理，并按 topic 交给 `repo/event_handler.go` 的确认型消费者（只校验对应聚合存在，重复投递不会再次扣分或加库存）。订单创建只写 `OrderCreated`，不会把 `PENDING` 订单误标为 `OrderPaid`；`PointsGranted` 与 `OrderPaid` 只有消费者、暂无生产者。事件主题统一使用 `eventbus` 常量。
 
 ### Outbox 死信处理
 
-当前服务未启动 Worker，也没有业务消费者：重放只会让事件回到待投递状态，不会实际产生下游副作用。管理员可通过 `GET /api/v1/admin/outbox/dead-letters` 查询死信，通过 `POST /api/v1/admin/outbox/{id}/replay` 重置单条死信；消费者接入后必须按事件 ID 做幂等处理，避免租约过期或重放导致重复副作用。
+Worker 已随服务启动，重放会让事件回到待投递状态并由 Worker 再次投递；消费者目前只确认对应聚合存在，因此不会产生扣分、加库存等下游副作用。重放接口本身尚未写审计记录。管理员可通过 `GET /api/v1/admin/outbox/dead-letters` 查询死信，通过 `POST /api/v1/admin/outbox/{id}/replay` 重置单条死信；消费者必须按事件 ID 做幂等处理，避免租约过期或重放导致重复副作用。
 
 1. 先以只读方式确认连接的是目标数据库，查询死信；事件内容和错误信息可能包含敏感数据，应限制访问和传播。
 
@@ -191,7 +191,7 @@ Worker 实现支持轮询和重试，但业务消费者未接入前不启动，�
    -- 核对为 1 后执行 COMMIT；否则执行 ROLLBACK。
    ```
 
-5. 消费者和 Worker 启用后，按事件 ID 查询 `dispatched_at`、`attempts`、`last_error` 和 `dead_letter_at`，确认处理结果。当前 HTTP 重放接口不替代消费者幂等与运维审批。
+5. 重放后按事件 ID 查询 `dispatched_at`、`attempts`、`last_error` 和 `dead_letter_at`，确认处理结果。当前 HTTP 重放接口不替代消费者幂等与运维审批，且重放动作本身没有审计记录。
 
 选择 EDA 而非“经典分层同步调用”的理由、与其他架构方案的对比，写在 [设计规格说明书](docs/设计规格说明书.md) 的「2.1.1 架构决策与选型」（含候选方案对比、约束支持度与决策记录）；逻辑架构（包图）、物理架构（部署图）见 [docs/uml](docs/uml)。
 
@@ -211,8 +211,8 @@ green-travel-points/
 │   │       ├── config/config.go      # 环境变量 → Config，含默认值与取值范围校验
 │   │       ├── domain/               # 纯业务规则：碳核算、积分换算、订单状态机（45 个用例）
 │   │       ├── eventbus/             # 领域事件主题、处理器契约与 Worker
-│   │       ├── httpserver/           # 路由、中间件、统一响应壳、各业务 handler（92 个测试函数）
-│   │       └── repo/                 # 手写 SQL：连接池、行程、商品、积分、订单、运营后台；9 个测试文件、46 个测试函数（DB 集成 39 + 纯函数 7），DB 用例由 REPO_TEST_DSN 门控
+│   │       ├── httpserver/           # 路由、中间件、统一响应壳、各业务 handler（95 个测试函数）
+│   │       └── repo/                 # 手写 SQL：连接池、行程、商品、积分、订单、运营后台；9 个测试文件、49 个测试函数（DB 集成 46 + 纯函数 3），DB 用例由 REPO_TEST_DSN 门控
 │   └── web/                          # React 前端：用户端 8 页 + 运营后台 3 页（/admin）
 │       ├── AGENTS.md                 # 前端专项代理指南（Astryx 工作流与规则，由 astryx init 维护）
 │       ├── src/{pages,components,services,lib,themes,types}/  # themes/ = Astryx 品牌主题；pages/admin = M8 后台三屏；types/api.ts = 生成契约
@@ -390,17 +390,17 @@ pwsh -File .\scripts\verify.ps1
 | 层级 | 范围 | 命令 | 现状 |
 | --- | --- | --- | --- |
 | 单元测试（Go · domain） | 碳核算、积分换算、日上限、订单状态机 | `go test ./internal/domain -v` | 12 个测试函数 / 45 个用例（含表驱动子用例），全绿 |
-| 单元测试（Go · http） | 路由、中间件、认证、限流、各 handler（假存储，不连库） | `go test ./internal/httpserver -v` | 92 个测试函数 / 143 例（含子测试），全绿 |
+| 单元测试（Go · http） | 路由、中间件、认证、限流、各 handler（假存储，不连库） | `go test ./internal/httpserver -v` | 95 个测试函数 / 145 例（含子测试），全绿 |
 | 单元测试（Go · app） | `sys_config` / `travel_mode` 参数校验、注册与商品字段校验（UC-14） | `go test ./internal/app -v` | 5 个函数 / 72 例（含子测试），全绿 |
 | 单元测试（Go · cmd/server） | 启动日志的 DSN 目标判定：本机 / 局域网 / ZeroTier / socket / 非法 DSN；写超时与请求超时的关系、常驻过期清算间隔校验 | `go test ./cmd/server -v` | 5 个函数 / 22 个用例 |
 | 单元测试（前端） | Envelope 解包、错误映射、65s 超时与 401 回跳、幂等键降级、会话存储容错、枚举兜底、表单校验 | `npx vitest run` | 5 个文件 35 例（http 8 + idempotency 4 + session 4 + enums 5 + validators 14） |
 | 页面测试（前端） | 登录失败态与 `?next=` 回跳、行程上报/重复提交/上报后刷新碳趋势、商城空态与分页截断、订单取消/翻页/`?created=` 高亮、兑换二次确认与失败重试复用幂等键、各页取数失败态与重试、后台订单二次确认/按行禁用/翻页、后台角色门 403/200 | `npx vitest run src/pages` | 11 个文件 47 例，jsdom + Testing Library + MSW |
-| E2E（前端） | 注册 → 上报两笔行程 → 积分到账 → 商城兑换 → 取消返还；登录失败提示 | `npm run test:e2e` | Playwright + 真后端 + 共享库，2 例全绿，11 张截图存 `docs/screenshots/` |
+| E2E（前端） | 注册 → 上报两笔行程 → 积分到账 → 商城兑换 → 取消返还；登录失败提示；运营后台建商品到确认接单 | `npm run test:e2e` | Playwright + 真后端 + 共享库，2 个文件 3 例（主链路 2 + 运营后台 1），11 张截图存 `docs/screenshots/` |
 | 类型检查 | 前端全量 | `npx tsc --noEmit` | 零错误 |
 | 契约一致性 | `docs/api/openapi.yaml` ↔ `apps/web/src/types/api.ts` | `npm run gen:api` 后 `git diff --exit-code` | 已接入 `verify.ps1` 与 CI |
 | E2E（消费者主链路） | 注册 → 上报 → 积分到账 → 兑换 → 取消返还 | `E2E_API_TARGET=… npm run test:e2e` | 2 条用例绿，11 张截图在 `docs/screenshots/` |
 | E2E（运营后台） | 建商品 → 上架 → 改库存 → 下单 → 后台确认接单 | `npx playwright test`（apps/web） | 1 条用例已通过（PR #55，选择器已改「确认接单」）；截图证据在 `docs/p5-evidence/` |
-| 集成测试 | repo + 真实 MySQL：兑换成功 / 积分不足 / 批次不足回滚 / 库存不足 / 限购 / 取消回填批次 / 20 并发防超卖 / 对账 / 人工调账与审计写入 / 积分批次发放 / 行程幂等与账本对账 / 并发日上限 / Outbox 重试、死信与租约 / 跨用户同幂等键 / 同值更新 / 过期清算拒绝 / 对账批次偏差 | `REPO_TEST_DSN=… go test ./internal/repo -v` | 9 个测试文件、46 个测试函数（DB 集成 39 + 纯函数 7）；**已进 CI**：`mysql:8.4` service + 12 组迁移后整包执行，0 SKIP 由 job 内清单校验强制 |
+| 集成测试 | repo + 真实 MySQL：兑换成功 / 积分不足 / 批次不足回滚 / 库存不足 / 限购 / 取消回填批次 / 20 并发防超卖 / 对账 / 人工调账与审计写入 / 积分批次发放 / 行程幂等与账本对账 / 并发日上限 / Outbox 重试、死信与租约 / 跨用户同幂等键 / 同值更新 / 过期清算拒绝 / 对账批次偏差 | `REPO_TEST_DSN=… go test ./internal/repo -v` | 9 个测试文件、49 个测试函数（DB 集成 46 + 纯函数 3）；**已进 CI**：`mysql:8.4` service + 12 组迁移后整包执行，0 SKIP 由 job 内清单校验强制 |
 | 性能 | 行程上报、兑换并发 | 待建（k6） | 未建：计划 S6 起 |
 | 部署冒烟 | 探针/登录/积分/商品/订单/审计/参数（默认只读）；`-AllowMutate` 追加建商品/改库存/下单/取消/调账/改参数并冲正 | `pwsh -File scripts/smoke-deploy.ps1 -ApiBase …` | 只读与写路径均全 PASS，记录见 [部署冒烟记录](docs/deploy/部署冒烟记录.md) |
 
@@ -418,7 +418,7 @@ docker compose -f deploy/docker-compose.yml up -d --build
 
 compose 编排三个服务，全部带 healthcheck：`mysql` 首次启动按文件名顺序导入 12 组迁移（`000001`–`000012`），最后执行 `99_seed.sh` 导入 `db/seed/dev_demo.sql`（`SEED_ON_INIT=0` 可关闭），因此 `down -v && up -d --build` 之后种子账号可直接登录；`api` 等 `mysql` 健康后启动，`/healthz` 探针让它自己变 healthy；`web` 等 `api` 健康后启动，`deploy/Dockerfile.web` 多阶段构建（`npm ci && npm run build` → nginx 托管 `dist/`），`deploy/nginx.conf` 含 SPA 回退、`/api` 反代、90s 代理超时与 Docker DNS 动态解析（api 容器重建后不会 502）。物理部署拓扑见 [部署图](docs/uml/06-部署图.puml)。
 
-迁移挂载是否齐全由 `pwsh -File scripts/check-compose-migrations.ps1` 校验（逐行锚定挂载、跳过注释、校验 initdb 序号 1..11 连续唯一，已接入 `verify.ps1`）；启动后 `pwsh -File scripts/smoke-deploy.ps1 -ApiBase http://127.0.0.1:8080` 默认只读巡检，加 `-AllowMutate` 才跑建商品/下单/取消/调账/改参数的写路径并自动冲正、归档。
+迁移挂载是否齐全由 `pwsh -File scripts/check-compose-migrations.ps1` 校验（逐行锚定挂载、跳过注释、校验 initdb 序号 1..12 连续唯一，已接入 `verify.ps1`）；启动后 `pwsh -File scripts/smoke-deploy.ps1 -ApiBase http://127.0.0.1:8080` 默认只读巡检，加 `-AllowMutate` 才跑建商品/下单/取消/调账/改参数的写路径并自动冲正、归档。
 
 > 本机 Docker 引擎不可用（`docker version` 连 `dockerDesktopLinuxEngine` 报 500，且未安装 WSL2），因此**未做容器实跑**。替代证据：`docker compose config` 解析通过；按 compose 相同的挂载顺序在空库重放 12 组迁移得到 15 张表、导入 seed 后跑通 API 冒烟，全过程见 [部署冒烟记录](docs/deploy/部署冒烟记录.md) 与 [P5 整改记录](docs/deploy/P5-测试与部署-整改记录.md)。
 
@@ -439,11 +439,11 @@ compose 编排三个服务，全部带 healthcheck：`mysql` 首次启动按文�
 
 | 编号 | 角色 | 一句话职责 | Sprint 1 起手位置 |
 | --- | --- | --- | --- |
-| P1 | 组长 / 架构与建模 ______（待填写） | 业务规则定稿、全套 UML、文档统稿、进度与互评 | 出用例图、域模型、包图；维护契约与自查表 |
-| P2 | 后端 / 核心域与事件引擎 ______（待填写） | 工程骨架、数据模型、认证、行程上报链路 | `internal/httpserver/router.go` 预留的 `/api/v1/trips`，复用 `domain.EvaluateTrip` |
-| P3 | 后端 / 积分商城与运营 ______（待填写） | 积分账户与流水、商品、订单、兑换 | 续写账本与商品表迁移；实现 `PointsGranted` 消费者 |
-| P4 | 前端 / 用户端 ______（待填写） | 前端工程化与用户端页面 | `apps/web/src/routes.tsx` 的占位页逐个替换；`src/lib/http.ts` 已封装 Envelope |
-| P5 | 测试与部署 / 运营后台 ______（待填写） | 三层测试、CI / 容器化、测试报告 | `scripts/verify.ps1` + `deploy/`；补基本路径法 / 等价类用例表 |
+| P1 | 组长 / 架构与建模 李响 | 业务规则定稿、全套 UML、文档统稿、进度与互评 | 出用例图、域模型、包图；维护契约与自查表 |
+| P2 | 后端 / 核心域与事件引擎 王浩然 | 工程骨架、数据模型、认证、行程上报链路 | `internal/httpserver/router.go` 预留的 `/api/v1/trips`，复用 `domain.EvaluateTrip` |
+| P3 | 后端 / 积分商城与运营 李毅航 | 积分账户与流水、商品、订单、兑换 | 账本与商品表迁移；Outbox 确认型消费者的订单/积分事件校验 |
+| P4 | 前端 / 用户端 宋昊阳 | 前端工程化与用户端页面 | `apps/web/src/routes.tsx` 的占位页逐个替换；`src/lib/http.ts` 已封装 Envelope |
+| P5 | 测试与部署 / 运营后台 毛兆乾 | 三层测试、CI / 容器化、测试报告 | `scripts/verify.ps1` + `deploy/`；补基本路径法 / 等价类用例表 |
 
 完整职责、WBS 与逐周任务矩阵见 [项目分工与迭代计划](docs/项目分工与迭代计划.md)。
 
@@ -458,8 +458,8 @@ compose 编排三个服务，全部带 healthcheck：`mysql` 首次启动按文�
 | S0 | 第 1 周 | 技术栈验证、业务规则冻结、骨架搭建 | 准备 | ✅ 已完成 |
 | S1 | 第 2–4 周 | 需求建模：角色 / 用例 / 活动图 / 域模型 / 非功能需求 | 实验一 | ✅ 已完成（12 张 UML 源图 + 成图） |
 | S2 | 第 5–7 周 | 设计建模 + 垂直切片（登录 → 上报 → 碳核算 → 积分） | 实验二 | ✅ 主链路已通（认证 + 行程 + 积分） |
-| S3 | 第 8–10 周 | 商城闭环 + 订单状态机 + Outbox Worker | 实验三 | 🚧 商城闭环、状态机与 Worker 已实现；业务处理器待接入 |
-| S4 | 第 11–13 周 | 三层测试 + 性能 + 容器化部署 + 报告四 / 五章 | 实验四 | ⏳ 未开始 |
+| S3 | 第 8–10 周 | 商城闭环 + 订单状态机 + Outbox Worker | 实验三 | ✅ 商城闭环、状态机、Worker 与确认型消费者已实现 |
+| S4 | 第 11–13 周 | 三层测试 + 性能 + 容器化部署 + 报告四 / 五章 | 实验四 | 🚧 部分完成（测试与报告已由调整后 S6 承接；容器实跑未做） |
 
 **调整后计划（当前口径）**
 
@@ -469,8 +469,8 @@ compose 编排三个服务，全部带 healthcheck：`mysql` 首次启动按文�
 | S2 | 第 4–5 周 | 设计建模：三方案对比、包图/部署图、表2-1/2-2/2-3 | 实验二 | ✅ 设计规格与 51 张 UML 已补；19/19 用例均有鲁棒图与顺序图（新增 27 张，图2-18～2-44） |
 | S3 | 第 6–7 周 | 主链路：认证 → 行程 → 碳核算 → 积分发放 | 实验二/三 | ✅ 主链路已通（含幂等与日上限）；自签 HMAC token 为临时实现 |
 | S4 | 第 8–9 周 | 商城闭环：商品 → 兑换 → 订单状态机 → 取消退分 | 实验三 | 🚧 兑换/订单/取消主体已实现；批次发放已接入 `/trips`；并发/取消已有 repo 集成用例 |
-| S5 | 第 10–11 周 | 运营后台 + Outbox Worker + 对账/审计 | 实验三 | 🚧 运营 API 与后台三屏已实现（含参数配置 / 过期清算 / 调账与审计查询）；Worker 业务处理器待接入 |
-| S6 | 第 12–13 周 | 三层测试、部署、报告四/五章、答辩 | 实验四 | ⏳ 未开始 |
+| S5 | 第 10–11 周 | 运营后台 + Outbox Worker + 对账/审计 | 实验三 | 🚧 运营 API 与后台三屏已实现（含参数配置 / 过期清算 / 调账与审计查询）；Worker 已启用并带确认型消费者，重放审计待补 |
+| S6 | 第 12–13 周 | 三层测试、部署、报告四/五章、答辩 | 实验四 | 🚧 部分完成（测试报告、UML、门禁与 repo 集成已落地；容器实跑与部署 URL 未完成） |
 
 **Sprint 0 验收**
 
@@ -522,6 +522,9 @@ icacls "D:\coding\green-travel-points" /grant "$env:USERNAME:(OI)(CI)F" /T /C
 | [设计规格说明书](docs/设计规格说明书.md) | 架构方案对比与决策、包图/部署图、表2-1/2-2/2-3、实现偏差（实验二） |
 | [用户故事地图与Backlog](docs/用户故事地图与Backlog.md) | 故事地图、40 条用户故事、Sprint 切片与验收标准 |
 | [实验报告（Markdown）](docs/实验报告-绿行积分.md) / [DOCX](docs/实验报告-绿行积分.docx) | 五章完整报告：需求、设计、原型、测试、总结与互评 |
+| [指导书要求与代码现状差异清单](docs/指导书要求与代码现状差异清单.md) | 41 项“指导书要求 vs 代码现状”，答辩前先看这张表 |
+| [答辩讲解稿](docs/答辩讲解稿.md) | 10 分钟默认讲解、35 题追问、8/15 分钟裁剪表、一页纸数字卡 |
+| [文档与代码对齐情况表](docs/文档与代码对齐情况表.md) | 每处文档改动的原文、改法与代码依据 |
 | [Sprint 0 骨架说明](docs/Sprint0-骨架说明.md) | 实施记录、实测数据、踩坑与验收证据 |
 | [数据库联通记录](docs/数据库联通记录.md) | 建库、迁移执行、连通性验证全过程 |
 | [PlantUML 建模指南](docs/PlantUML建模指南.md) | 出图流程与 `scripts/uml-export.ps1` 用法 |

@@ -24,7 +24,7 @@ FE --> U : 订单卡片（状态 / 积分 / 时间）
 
 U -> FE : 打开订单详情 / 出示核销码
 alt 订单为 PENDING / PAID / SHIPPED
-  FE --> U : 展示 redeemCode 文本（二维码由前端渲染）
+  FE --> U : 展示 redeemCode 文本（无二维码）
 else 订单已 CANCELLED / COMPLETED
   FE --> U : 不展示可用核销码，显示终态
 end

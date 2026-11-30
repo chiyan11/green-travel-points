@@ -279,7 +279,7 @@ UPDATE user SET password_hash =
 同名更新与同值改库存都算成功（幂等，不返回 404）。
 
 订单流转非法时返回 `409 ILLEGAL_TRANSITION`；每次流转都会写 `event_outbox`
-（`OrderConfirmed` / `OrderShipped` / `OrderCompleted`）；业务消费者未接入，Worker 暂不启动，事件保持待投递。
+（`OrderConfirmed` / `OrderShipped` / `OrderCompleted`）；Worker 随服务启动，确认型消费者按 topic 校验订单存在，重复投递不会重复扣分/加库存；重放与死信接口见 §6，重放动作尚无审计。
 
 > `GET /api/v1/admin/products` 会随每个商品返回 `skus` 明细（`id / name / pointsPrice / stock / soldCount`），
 > 后台「改库存」直接用 `skus[].id` 调 `PUT /api/v1/admin/skus/{id}/stock`；
@@ -479,7 +479,7 @@ go build ./...
 
 `internal/repo/orders_test.go` 覆盖兑换成功 / 积分不足 / 批次不足拒绝 / 库存不足 / 限购 / 取消退款回填 /
 20 并发防超卖 / 对账；`audit_test.go` 覆盖人工调账与审计；`batches_test.go` 覆盖行程发批次后的账本平衡；
-`trips_test.go` 覆盖行程幂等重放、并发限额与账本对账；`points_test.go` 覆盖 365 天碳减排窗口；`outbox_integration_test.go` 覆盖失败重投、死信与租约；`p1_regression_test.go` 覆盖 P1 修复（跨用户同幂等键、同值更新不误报 404、过期清算拒绝、对账批次偏差）；`p3_review_test.go` 覆盖运营取消订单退款/审计与过期清算审计。数据库用例共 39 例（另有纯函数 7 例，合计 46 个测试函数）；**未设置 `REPO_TEST_DSN` 时数据库用例全部跳过**，
+`trips_test.go` 覆盖行程幂等重放、并发限额与账本对账；`points_test.go` 覆盖 365 天碳减排窗口；`outbox_integration_test.go` 覆盖失败重投、死信与租约；`p1_regression_test.go` 覆盖 P1 修复（跨用户同幂等键、同值更新不误报 404、过期清算拒绝、对账批次偏差）；`p3_review_test.go` 覆盖运营取消订单退款/审计与过期清算审计。数据库用例共 46 例（另有纯函数 3 例，合计 49 个测试函数）；**未设置 `REPO_TEST_DSN` 时数据库用例全部跳过**，
 所以 CI 与没装库的机器不受影响。
 
 用例会**整表清空**，因此 DSN 指向的库名必须以 `_test` 结尾，防止误洗演示库。

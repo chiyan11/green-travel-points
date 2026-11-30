@@ -38,7 +38,7 @@ C1 --> E4 : 读 REDEEM 流水
 U --> B3 : 出示核销码
 B3 --> C2 : readCode(orderId)
 C2 --> E1 : 读 redeem_code / order_no
-C2 --> B3 : 展示二维码文本
+C2 --> B3 : 展示核销码文本（无二维码）
 
 note bottom of C1
   **实现状态：已实现**（orders.go list）。

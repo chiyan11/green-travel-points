@@ -1,6 +1,6 @@
 @startuml 图2-10 序列图：兑换商品（UC-08 用例实现）
 ' 依据：需求规格说明书 §2.3.2 UC-08；实际代码 apps/api/internal/repo/orders.go
-' 事实：没有 usecase；OrderHandler 调 repo.Store；sqlc 未启用；Worker 已实现（业务消费未接入）
+' 事实：没有 usecase；OrderHandler 调 repo.Store；sqlc 未启用；Worker 已随服务启动，消费者只确认聚合存在
 
 skinparam defaultFontName "Microsoft YaHei"
 skinparam dpi 150
@@ -64,8 +64,8 @@ else 首次请求
       发放端已写 point_batch；
       批次不足时返回 INSUFFICIENT_POINTS
       并整体回滚（PR #40）；
-      剩余缺口是未过滤 expires_at，
-      过期批次仍可能被扣（见 §4 DEV-03）。
+      consumeBatches 已过滤 expires_at > NOW(3)，
+      过期批次不会被扣（§4 DEV-03 已关闭）。
     end note
     R -> DB : INSERT event_outbox\n(topic='OrderCreated', aggregate_type='order',\n aggregate_id=orderNo)
     R -> DB : COMMIT
@@ -79,12 +79,14 @@ deactivate R
 deactivate H
 deactivate API
 
-== 事务提交之后：事件只写不消费 ==
+== 事务提交之后：Worker 投递并确认 ==
 
-W -> DB : 轮询待处理 event_outbox\n（行锁跳过已被其他 Worker 锁定的事件）
+participant "Outbox Worker\n(eventbus)" as W
+participant "确认型消费者\n(repo/event_handler.go)" as EH
+W -> DB : 轮询待处理 event_outbox\n（FOR UPDATE SKIP LOCKED）
 DB --> W : events
-W -> M : 通知新订单（站内信 / 邮件模拟）
-M --> W : ack
+W -> EH : handler(event)：按 topic 校验聚合存在
+EH --> W : ok
 W -> DB : 成功写 dispatched_at\n失败退避重试，超限写 dead_letter_at
 
 == 备选：取消订单（BR-12 原路回滚） ==
@@ -125,8 +127,8 @@ note over R, DB
   **append-only**：取消不修改原 REDEEM 流水，而是补一条 REFUND；
   优先按 point_batch_txn 把原批次回填为 ACTIVE（expires_at 不变），
   找不到消费明细的历史数据才新建退款批次（BR-11/BR-12）。
-  但正常发放路径没有批次，导致“退款有批次、消费无批次”的不对称，
-  是 §4 偏差 DEV-03 的直接表现。
+  发放路径已在同一事务写 point_batch，消费与退款均写 point_batch_txn，
+  不再存在“退款有批次、消费无批次”的不对称（DEV-03 已关闭）。
 end note
 
 @enduml
