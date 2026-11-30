@@ -39,7 +39,7 @@ C3 --> E2 : SELECT balance FOR UPDATE
 C3 --> E3 : INSERT TRAVEL 流水
 C3 --> E4 : INSERT 批次（grant_txn_id）
 C3 --> E2 : UPDATE balance / version
-C1 --> E5 : INSERT PointsGranted 事件
+C1 --> E5 : 随行程事务写 TripVerified\n（不单独发 PointsGranted）
 C1 --> B1 : 返回 granted / cappedByDaily
 U --> B2 : 查看积分概览
 B2 --> C1 : summary()

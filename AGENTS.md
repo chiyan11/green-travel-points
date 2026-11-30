@@ -304,9 +304,9 @@ pages/*.tsx  ──►  services/*.ts  ──►  lib/http.ts  ──►  fetch
 | 层级 | 位置 | 规模 | 特点 |
 | --- | --- | --- | --- |
 | 领域单测 | `apps/api/internal/domain/*_test.go` | 12 个函数 / 45 例 | 表驱动，覆盖边界与非法输入 |
-| HTTP 单测 | `apps/api/internal/httpserver/*_test.go` | 92 个测试函数 / 143 例（含子测试） | 注入假存储，**不连 MySQL**；断言响应壳、错误码、限流与时长窗口 |
+| HTTP 单测 | `apps/api/internal/httpserver/*_test.go` | 95 个测试函数 / 145 例（含子测试） | 注入假存储，**不连 MySQL**；断言响应壳、错误码、限流与时长窗口 |
 | 参数校验单测 | `apps/api/internal/app/admin_test.go`、`validation_test.go` | 5 个函数 / 72 例（含子测试） | `sys_config` 数值规则、`travel_mode` 更新校验、注册与商品字段校验，纯函数表驱动 |
-| repo 集成测试 | `apps/api/internal/repo/orders_test.go`、`audit_test.go`、`batches_test.go`、`points_test.go`、`trips_test.go`、`outbox_test.go`、`outbox_integration_test.go`、`p1_regression_test.go`、`p3_review_test.go` | 9 文件、46 个测试函数（DB 集成 39 + 纯函数 7） | 真连 MySQL；`REPO_TEST_DSN` 未设置时数据库用例 SKIP（CI 必设）；DSN 数据库名必须以 `_test` 结尾；`p1_regression_test.go` 覆盖 P1 修复（跨用户同幂等键、同值更新、过期清算拒绝、对账批次偏差） |
+| repo 集成测试 | `apps/api/internal/repo/orders_test.go`、`audit_test.go`、`batches_test.go`、`points_test.go`、`trips_test.go`、`outbox_test.go`、`outbox_integration_test.go`、`p1_regression_test.go`、`p3_review_test.go` | 9 文件、49 个测试函数（DB 集成 46 + 纯函数 3） | 真连 MySQL；`REPO_TEST_DSN` 未设置时数据库用例 SKIP（CI 必设）；DSN 数据库名必须以 `_test` 结尾；`p1_regression_test.go` 覆盖 P1 修复（跨用户同幂等键、同值更新、过期清算拒绝、对账批次偏差） |
 | 启动日志单测 | `apps/api/cmd/server/dbendpoint_test.go`、`main_test.go` | 5 个函数 / 22 例 | 表驱动：默认 DSN、局域网 / ZeroTier、localhost、IPv6 回环、unix socket、省略地址、非法 DSN；另测 `WriteTimeout` 跟随请求超时、`POINTS_EXPIRE_INTERVAL` 解析与常驻清算调度阈值 |
 | 前端单测 | `apps/web/src/lib/*.test.ts`、`apps/web/src/services/*.test.ts` | 5 文件 35 例 | `http.test.ts` 用 `vi.stubGlobal('fetch')` 测解包、错误映射、65s 超时与 401 回跳地址；`idempotency.test.ts` 测 `randomUUID` 缺失时的 `getRandomValues` 回退；`session.test.ts` 测存储不可用；`enums.test.ts` 测未知枚举兜底与 `dailyCap:0` |
 | 前端页面测试 | `apps/web/src/pages/*.test.tsx`、`apps/web/src/pages/admin/*.test.tsx` | 11 文件 47 例 | jsdom + Testing Library + MSW 3 拦截 `fetch`；`src/test/render.tsx` 提供 QueryClient/路由壳，`src/test/http.ts` 造 `{code,message,data}` 壳（测试里也重放后端协议，不是随手 mock） |
@@ -408,11 +408,11 @@ E2E **不在门禁里**：它需要真实后端 + 共享库，CI 没有这些环
 | 项 | 现状 | 若要接手 |
 | --- | --- | --- |
 | 积分批次 | 行程发放已在同一事务创建 `point_batch`，扣减/退款写 `point_batch_txn`；扣减严格按 FIFO 并跳过已过期批次，批次不足直接失败回滚；取消回填不复活过期/冲正批次。过期清算有手动接口（`POST /admin/points/expire`，必填 `reason` 并写 `POINTS_EXPIRE` 审计），也可设 `POINTS_EXPIRE_INTERVAL=30m` 启动常驻任务（默认关闭，操作人 0=系统） | 无 |
-| Outbox Worker | Worker 支持短事务认领、重试与死信；业务消费者尚未接入，Worker 当前不启动，事件保持待投递。租约到期可能重复投递 | 接入幂等消费者；补死信查询/人工重放接口；共享库执行 `000009` 前先协调 |
+| Outbox Worker | Worker 支持短事务认领、重试、死信与按 topic 分派的确认型消费者，并随 `main.go` 启动；消费者只校验聚合存在，重复投递不会重复扣分/加库存。死信查询与单条重放已实现，重放动作尚无审计；租约到期可能重复投递 | 补重放审计与外部告警；共享库执行 `000009` 前先协调 |
 | 密码哈希 | PBKDF2-HMAC-SHA256（`pbkdf2$600000$salt$digest`，600000 次迭代、32 字节派生、16 字节随机盐；校验时拒绝旧 `sha256$` 与低于 100000 次迭代的记录） | 如需更强 KDF 换 argon2id；换算法时要同时改签发与校验并重设种子 |
 | Token | 自签 HMAC-SHA256 紧凑串，**不是标准 JWT**（无 header 段） | 需要标准 JWT 时统一改签发与校验两端 |
 | sqlc | `apps/api/sqlc.yaml` 已配置但未启用，repo 全是手写 SQL | 启用即要重写 repo 层，别半途混用 |
-| 集成 / E2E | repo 集成测试 9 文件、46 个测试函数（DB 集成 39 + 纯函数 7），**已进 CI**（`mysql:8.4` service + 迁移 + DSN，0 SKIP 由清单校验强制）；E2E 主链路与运营后台已建（真后端 + 共享库），仍**未**进 CI | E2E 若要进 CI，需先给 CI 一个可用的 MySQL 服务容器与种子导入步骤 |
+| 集成 / E2E | repo 集成测试 9 文件、49 个测试函数（DB 集成 46 + 纯函数 3），**已进 CI**（`mysql:8.4` service + 迁移 + DSN，0 SKIP 由清单校验强制）；E2E 主链路与运营后台已建（真后端 + 共享库），仍**未**进 CI | E2E 若要进 CI，需先给 CI 一个可用的 MySQL 服务容器与种子导入步骤 |
 | 部署 | compose 三服务均带 healthcheck（mysql/api/web），首次初始化按 01..12 挂载迁移后由 `99_seed.sh` 导入 seed（`SEED_ON_INIT=0` 关），端口 `${API_PORT:-8080}` / `${WEB_PORT:-8088}` / `${MYSQL_PORT:-3307}`；nginx 显式 90s 代理超时 + `resolver 127.0.0.11` 变量 `proxy_pass`；根 `.dockerignore` + Dockerfile 只 COPY 源码（web 镜像不再带入宿主 node_modules）；本机 Docker 引擎不可用（缺 WSL2），容器未实跑，替代证据见 `docs/deploy/部署冒烟记录.md` 与 `docs/deploy/P5-测试与部署-整改记录.md` | 在有 Docker 的机器补一次 `down -v && up -d --build` 实跑截图（含 `ps` 三服务 healthy、浏览器经 nginx 访问）；E2E 仍未进 CI |
 | 前端包体 | `vite build` 单包约 540 kB（gzip 163 kB）+ CSS 354 kB（gzip 54 kB）；移除 ECharts 后已从 1.95 MB 降下来，仍略超 500 kB 警告。 | 用路由级 `import()` 分包；预算从 gzip 163 kB 起算 |
 | 会话存储 | token 存在 `localStorage['gtp_session']`（`lib/session.ts`），写入失败会返回 `false` 并由登录页提示「浏览器存储不可用」；未上 HttpOnly Cookie（需要后端发 Cookie + CSRF 双改） | 若要防 XSS 窃 token，后端改发 `HttpOnly; Secure; SameSite=Lax` Cookie 并按 `SameSite` 补 CSRF 校验；前端同时去掉 `localStorage` 读取 |

@@ -45,7 +45,7 @@ B3 --> C1 : listAuditLogs(action=CONFIG_UPDATE)
 
 note bottom of C1
   **实现状态：后端已实现，前端部分实现**。
-  GET/PUT /admin/config 与 PUT /admin/travel-modes/{code} 已上线；
+  GET/PUT /admin/config 与 PUT /admin/travel-modes/{code} 已实现；
   后台前端目前只有商品/订单三屏，参数页尚未挂载；
   batch 更新整批回滚，距离区间 min < max 在事务内复核。
 end note

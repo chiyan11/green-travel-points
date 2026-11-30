@@ -16,7 +16,7 @@ if (granted > 0?) then (是)
   :INSERT point_txn(TRAVEL, +granted);
   :INSERT point_batch\n(granted_amount=granted,\n remaining=granted,\n expires_at=now+days,\n grant_txn_id=txn.id);
   :UPDATE point_account\n(balance, total_saved_g, version);
-  :INSERT event_outbox(PointsGranted);
+  :随行程事务写 TripVerified\n（不单独发 PointsGranted）;
   :COMMIT;
 else (否)
   :不写流水 / 不写批次;

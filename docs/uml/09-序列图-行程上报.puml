@@ -80,7 +80,7 @@ deactivate API
 
 W -> DB : SELECT ... FOR UPDATE SKIP LOCKED\nWHERE dispatched_at IS NULL\nAND dead_letter_at IS NULL\nAND available_at <= NOW() LIMIT 50
 DB --> W : events
-W -> W : 按 event_id 幂等消费\n（统计 / 徽章 / 通知）
+W -> W : 按 topic 确认聚合存在\n（统计 / 徽章 / 通知为目标态）
 W -> DB : 成功：UPDATE dispatched_at\n失败：attempts+1 + 指数退避；超限写 dead_letter_at
 
 note over UC, DB
