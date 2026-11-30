@@ -28,6 +28,7 @@ const orderColumns = `id, user_id, order_no, product_id, sku_id, product_name, s
 //  2. 账户行 FOR UPDATE → SKU 行 FOR UPDATE（固定顺序，避免死锁）；
 //  3. 锁后复核：商品在线、库存 > 0、balance - frozen ≥ 价格、未超限兑（BR-09）；
 //  4. 写订单 + REDEEM 流水 + 扣余额 + 扣库存 + 消耗积分批次；
+//  5. 写 event_outbox(OrderPlaced)，提交。
 //  5. 写 event_outbox(OrderCreated)，提交。
 func (s *Store) CreateOrder(ctx context.Context, in app.CreateOrderInput) (app.Order, bool, error) {
 	if in.IdempotencyKey != "" {
@@ -207,6 +208,7 @@ func (s *Store) CreateOrder(ctx context.Context, in app.CreateOrderInput) (app.O
 	if err := consumeBatches(ctx, tx, accountID, price, redeemTxnID); err != nil {
 		return app.Order{}, false, err
 	}
+	if err := insertOutbox(ctx, tx, eventbus.TopicOrderPlaced, "order", orderNo, map[string]any{
 	if err := insertOutbox(ctx, tx, eventbus.TopicOrderCreated, "order", orderNo, map[string]any{
 		"orderNo":   orderNo,
 		"userId":    in.UserID,

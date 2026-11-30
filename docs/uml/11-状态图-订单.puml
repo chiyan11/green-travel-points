@@ -36,7 +36,7 @@ state CANCELLED {
   CANCELLED : 已取消，积分原路退回
 }
 
-PENDING --> PAID : 商户确认\n【OrderPaid 已触发过，此处为 Confirm】\n守卫：sku.stock 已扣且商户存在
+PENDING --> PAID : 商户确认\n【OrderPlaced 已触发过，此处为 Confirm】\n守卫：sku.stock 已扣且商户存在
 PENDING --> CANCELLED : 用户取消 / 超时未确认\n守卫：未发货
 PAID --> SHIPPED : 商户发货\n守卫：PENDING→PAID 已完成
 PAID --> CANCELLED : 商户缺货 / 用户申诉\n守卫：未发货 → 退分 + 回补库存
