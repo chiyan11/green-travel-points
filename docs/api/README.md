@@ -84,7 +84,6 @@ npm run gen:api     # 读 ../../docs/api/openapi.yaml，生成 src/types/api.ts�
 2. `point_account` 行锁 → `product_sku` 行锁（固定顺序防死锁）；
 3. 锁后复核：商品在线 / 库存 > 0 / `balance - frozen ≥ 价格` / 未超 `limit_per_user`；
 4. 写 `redeem_order` + `point_txn(REDEEM)` + 扣余额 + 扣库存 + 按 FIFO 消耗 `point_batch`；
-5. 写 `event_outbox(OrderPlaced)`，提交。
 5. 写 `event_outbox(OrderCreated)`，提交。订单此时仍是 `PENDING`，不能发送 `OrderPaid`。
 
 管理员 Outbox 运维接口（需 ADMIN）：
